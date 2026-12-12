@@ -122,9 +122,10 @@ end
 class FakeSignExecutor
   attr_reader :calls
 
-  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true)
+  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true, old_tool: false)
     @calls = []
     @pqc_served = pqc_served
+    @old_tool = old_tool
     @tool_sha_ok = tool_sha_ok
     @unserved = unserved
     @unfound = unfound
@@ -135,15 +136,25 @@ class FakeSignExecutor
     if argv[0] == "gh"
       lag_or_materialize(argv)
     elsif argv[1] == "sign"
-      File.write(File.join(chdir, "#{argv.last}.asc"), "ASC-#{argv.last}")
-      # The pqc arm appears exactly when the pass passes --pqc-key-file
-      # and the fake tool "can serve it" (`pqc_served:` false models a
-      # windows build).
-      if argv.include?("--pqc-key-file") && @pqc_served
-        File.write(File.join(chdir, "#{argv.last}.pqc.asc"), "PQC-#{argv.last}")
-      end
+      fake_sign(argv, chdir)
     end
     ""
+  end
+
+  # `tebako-pkg sign` writes the .asc the way the real tool does; the pqc
+  # arm appears exactly when the pass passes --pqc-key-file and the fake
+  # tool "can serve it" (`pqc_served:` false models a windows build;
+  # `old_tool:` a tebako-pkg that predates the flag, word for word).
+  def fake_sign(argv, chdir)
+    name = argv.last
+    if argv.include?("--pqc-key-file") && @old_tool
+      raise TebakoRelease::Signer::SigningGateError,
+            "NAMED FAILURE: tebako-pkg exited 1: Error: sign failed: unknown option: --pqc-key-file"
+    end
+    File.write(File.join(chdir, "#{name}.asc"), "ASC-#{name}")
+    return unless argv.include?("--pqc-key-file") && @pqc_served
+
+    File.write(File.join(chdir, "#{name}.pqc.asc"), "PQC-#{name}")
   end
 
   def sign_calls
@@ -223,8 +234,9 @@ RSpec.describe TebakoRelease::Signer do
     end
   end
 
-  def signer_for(assets, env: enabled_env, executor: FakeSignExecutor.new, pqc_served: nil)
+  def signer_for(assets, env: enabled_env, executor: FakeSignExecutor.new, pqc_served: nil, old_tool: false)
     executor = FakeSignExecutor.new(pqc_served: pqc_served) unless pqc_served.nil?
+    executor = FakeSignExecutor.new(old_tool: true) if old_tool
     client = FakeSignClient.new(release: release, assets: assets,
                                 tool_release: tool_release, tool_assets: tool_assets)
     [TebakoRelease::Signer.new(client: client, executor: executor, env: env), client, executor]
@@ -388,6 +400,18 @@ RSpec.describe TebakoRelease::Signer do
       # An absent .pqc.asc must not make a converged target stale.
       expect(executor.sign_calls).to contain_exactly("probe.bin")
       expect(client.uploads).to be_empty
+    end
+
+    it "signs classical-only — never a dead sign leg — when the pinned tebako-pkg predates the flag" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      signer, client, executor = signer_for(assets, env: pqc_env, old_tool: true)
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(executor.sign_calls).to contain_exactly("probe.bin", "pkg-a")
+      expect(client.uploads.map { |u| u[:name] }).to contain_exactly("pkg-a.asc")
     end
 
     it "holds the .pqc.asc to the stale rule only when the arm is served" do
