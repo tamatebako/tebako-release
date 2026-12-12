@@ -309,13 +309,21 @@ module TebakoRelease
     # a probe file signed through the exact flags the pass uses, and the
     # sidecar either appears or it does not. One extra tool invocation
     # per pass; it decides every target's treatment.
-    def pqc_arm_served?(work, tool, key_file, pqc_key_file)
+    def pqc_arm_served?(work, tool, key_file, pqc_key_file) # rubocop:disable Metrics/MethodLength
       probe_dir = work.join("pqc-probe")
       FileUtils.mkdir_p(probe_dir)
       probe = "probe.bin"
       File.write(probe_dir.join(probe), "tebako-release: the pqc arm probe\n")
-      @executor.run(tool, "sign", "--key-file", key_file.to_s, "--pqc-key-file", pqc_key_file.to_s,
-                    "--no-sums", probe, chdir: probe_dir.to_s)
+      begin
+        @executor.run(tool, "sign", "--key-file", key_file.to_s, "--pqc-key-file", pqc_key_file.to_s,
+                      "--no-sums", probe, chdir: probe_dir.to_s)
+      rescue SigningGateError => e
+        # A tebako-pkg older than the dual-signature transition refuses
+        # the FLAG by name — a tool-age fact, not a key problem: the arm
+        # is not served (the caller says so once, classical-only). Any
+        # other failure is real and stands.
+        raise unless e.message.include?("unknown option: --pqc-key-file")
+      end
       served = probe_dir.join("#{probe}.pqc.asc").exist?
       FileUtils.remove_entry(probe_dir)
       served
