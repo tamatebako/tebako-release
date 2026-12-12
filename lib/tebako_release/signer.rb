@@ -60,6 +60,16 @@ module TebakoRelease
   # pass to the caller's own write-once names (the in-leg case); empty
   # signs everything stale (the operator backfill case).
   #
+  # The PQC arm (spec 09 §5b's dual-signature transition):
+  # TEBAKO_PQC_RELEASE_SIGNING_KEY — base64, like the classical secret —
+  # names the SECOND key whose composite arm signs `<asset>.pqc.asc`
+  # beside every `.asc`; the classical arm keeps the key every toolchain
+  # reads. Unset, the pass is exactly what it was. The arm is probed
+  # before anything is signed: a tool that cannot serve it (a windows
+  # build today) signs classical-only and the pass says so once — the
+  # declared arm then reports as the capability-missing class on the
+  # verify side, never a silent skip.
+  #
   # The ONE implementation every factory consumes — lifted from
   # tebako-runtime-ruby's scripts/sign_release.rb; the consuming repo is
   # declared through TebakoRelease.configure (or TEBAKO_RELEASE_REPO),
@@ -124,7 +134,7 @@ module TebakoRelease
     end
 
     # The one public verb. Returns :disarmed or :signed.
-    def sign_release # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+    def sign_release # rubocop:disable Metrics/AbcSize, Metrics/MethodLength, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       unless enabled?
         puts "release signing disarmed (TEBAKO_RELEASE_SIGNING_ENABLED != 'true') — unsigned-first (spec 09 §3)"
         return :disarmed
@@ -135,13 +145,19 @@ module TebakoRelease
       end
 
       release = find_release
-      Dir.mktmpdir do |dir|
+      Dir.mktmpdir do |dir| # rubocop:disable Metrics/BlockLength
         work = Pathname.new(dir)
         tool = fetch_verified_tool(work)
         key_file = materialize_key(work)
+        pqc_key_file = materialize_pqc_key(work)
         assets = with_transient_retries("release assets") { @client.release_assets(release.url) }
         targets = signature_targets(assets.map(&:name))
-        stale = stale_targets(targets, assets)
+        pqc_served = pqc_key_file && pqc_arm_served?(work, tool, key_file, pqc_key_file)
+        unless pqc_key_file.nil? || pqc_served
+          puts "#{@tag}: TEBAKO_PQC_RELEASE_SIGNING_KEY is set but this runner's tebako-pkg cannot serve " \
+               "the pqc arm — signing classical-only (the arm reports as the capability-missing class)"
+        end
+        stale = stale_targets(targets, assets, pqc: pqc_served)
         puts "#{@tag}: #{targets.size} signature targets, #{stale.size} need (re)signing"
         by_name = assets.to_h { |asset| [asset.name, asset] }
         converged = []
@@ -153,7 +169,8 @@ module TebakoRelease
                   "signing needs the listing's sha256 to prove the signed bytes are the served bytes"
           end
 
-          sign_one(work, key_file, tool, release, name, digest, by_name["#{name}.asc"])
+          sign_one(work, key_file, tool, release, name, digest, by_name["#{name}.asc"],
+                   pqc_served ? pqc_key_file : nil, by_name["#{name}.pqc.asc"])
           converged << name
         end
         assert_coverage!(targets, stale, converged)
@@ -178,12 +195,15 @@ module TebakoRelease
     # The targets whose .asc is absent or older than the asset itself: a
     # replaced asset invalidates its signature (new bytes), an untouched
     # asset keeps it (a detached signature over unchanged bytes stays
-    # valid — re-signing would only churn the release).
-    def stale_targets(targets, assets)
+    # valid — re-signing would only churn the release). With `pqc:` the
+    # `.pqc.asc` sidecar is held to the same rule — and only then: on a
+    # runner that cannot serve the arm its permanent absence must never
+    # make every target stale on every pass.
+    def stale_targets(targets, assets, pqc: false)
       by_name = assets.to_h { |asset| [asset.name, asset] }
       targets.select do |name|
-        asc = by_name["#{name}.asc"]
-        asc.nil? || asc.updated_at < by_name.fetch(name).updated_at
+        stale_signature?(by_name, name, ".asc") ||
+          (pqc && stale_signature?(by_name, name, ".pqc.asc"))
       end
     end
 
@@ -195,6 +215,12 @@ module TebakoRelease
 
     def signing_key
       (@env["TEBAKO_RELEASE_SIGNING_KEY"] || "").strip
+    end
+
+    # The second key of the dual-signature transition (nil = unset).
+    def pqc_signing_key
+      value = (@env["TEBAKO_PQC_RELEASE_SIGNING_KEY"] || "").strip
+      value.empty? ? nil : value
     end
 
     # The in-leg scope: comma/space-separated package stems this invocation
@@ -259,14 +285,40 @@ module TebakoRelease
     # rehearsal (real tebako-pkg, throwaway key) caught it — the spec
     # fakes never run real rnp. Garbage secrets fail named, never raw.
     def materialize_key(work)
-      key_file = work.join("release-key.asc")
+      materialize_key_from(signing_key, "release-key.asc", "TEBAKO_RELEASE_SIGNING_KEY", work)
+    end
+
+    def materialize_pqc_key(work)
+      return nil if pqc_signing_key.nil?
+
+      materialize_key_from(pqc_signing_key, "release-pqc-key.asc", "TEBAKO_PQC_RELEASE_SIGNING_KEY", work)
+    end
+
+    def materialize_key_from(secret, name, var, work)
+      key_file = work.join(name)
       begin
-        key_file.write(signing_key.unpack1("m0"))
+        key_file.write(secret.unpack1("m0"))
       rescue ArgumentError
-        raise SigningGateError, "NAMED FAILURE: the TEBAKO_RELEASE_SIGNING_KEY secret is not valid base64"
+        raise SigningGateError, "NAMED FAILURE: the #{var} secret is not valid base64"
       end
       key_file.chmod(0o600)
       key_file
+    end
+
+    # Whether this runner's tebako-pkg serves the pqc arm with these keys:
+    # a probe file signed through the exact flags the pass uses, and the
+    # sidecar either appears or it does not. One extra tool invocation
+    # per pass; it decides every target's treatment.
+    def pqc_arm_served?(work, tool, key_file, pqc_key_file)
+      probe_dir = work.join("pqc-probe")
+      FileUtils.mkdir_p(probe_dir)
+      probe = "probe.bin"
+      File.write(probe_dir.join(probe), "tebako-release: the pqc arm probe\n")
+      @executor.run(tool, "sign", "--key-file", key_file.to_s, "--pqc-key-file", pqc_key_file.to_s,
+                    "--no-sums", probe, chdir: probe_dir.to_s)
+      served = probe_dir.join("#{probe}.pqc.asc").exist?
+      FileUtils.remove_entry(probe_dir)
+      served
     end
 
     # The latest tebako release's tebako-pkg for this runner's platform,
@@ -306,17 +358,30 @@ module TebakoRelease
     # verify against the freshly registered key, then converge the .asc onto
     # the release. The digest is the no-fold rule's provenance: the signed
     # bytes are provably the bytes the release serves.
-    def sign_one(work, key_file, tool, release, name, digest, existing_asc) # rubocop:disable Metrics/AbcSize, Metrics/ParameterLists
+    def sign_one(work, key_file, tool, release, name, digest, existing_asc, # rubocop:disable Metrics/AbcSize, Metrics/ParameterLists, Metrics/MethodLength
+                 pqc_key_file = nil, existing_pqc_asc = nil)
       local = Pathname.new(local_packages_dir).join(name)
       target = if local.exist? && Digest::SHA256.file(local).hexdigest == digest
                  local
                else
                  download_served_bytes(work.join("assets"), name, digest)
                end
-      @executor.run(tool, "sign", "--key-file", key_file.to_s, "--no-sums", name, chdir: File.dirname(target.to_s))
+      sign_args = ["sign", "--key-file", key_file.to_s]
+      sign_args.push("--pqc-key-file", pqc_key_file.to_s) if pqc_key_file
+      sign_args.push("--no-sums", name)
+      @executor.run(tool, *sign_args, chdir: File.dirname(target.to_s))
       @executor.run(tool, "verify", name, chdir: File.dirname(target.to_s))
-      converge_asc(release, Pathname.new(File.join(File.dirname(target.to_s), "#{name}.asc")), existing_asc)
-      puts "#{name}: signed and converged"
+      dir = File.dirname(target.to_s)
+      converge_asc(release, Pathname.new(File.join(dir, "#{name}.asc")), existing_asc)
+      # The arm the tool served — the probe promised it would.
+      converge_asc(release, Pathname.new(File.join(dir, "#{name}.pqc.asc")), existing_pqc_asc) if pqc_key_file
+      puts "#{name}: signed and converged#{" (both arms)" if pqc_key_file}"
+    end
+
+    # A target's `suffix` sidecar is absent or older than the asset.
+    def stale_signature?(by_name, name, suffix)
+      sidecar = by_name["#{name}#{suffix}"]
+      sidecar.nil? || sidecar.updated_at < by_name.fetch(name).updated_at
     end
 
     # The backfill byte source: download the served asset and refuse to sign

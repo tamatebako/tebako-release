@@ -122,8 +122,9 @@ end
 class FakeSignExecutor
   attr_reader :calls
 
-  def initialize(tool_sha_ok: true, unserved: {}, unfound: {})
+  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true)
     @calls = []
+    @pqc_served = pqc_served
     @tool_sha_ok = tool_sha_ok
     @unserved = unserved
     @unfound = unfound
@@ -135,6 +136,12 @@ class FakeSignExecutor
       lag_or_materialize(argv)
     elsif argv[1] == "sign"
       File.write(File.join(chdir, "#{argv.last}.asc"), "ASC-#{argv.last}")
+      # The pqc arm appears exactly when the pass passes --pqc-key-file
+      # and the fake tool "can serve it" (`pqc_served:` false models a
+      # windows build).
+      if argv.include?("--pqc-key-file") && @pqc_served
+        File.write(File.join(chdir, "#{argv.last}.pqc.asc"), "PQC-#{argv.last}")
+      end
     end
     ""
   end
@@ -208,7 +215,16 @@ RSpec.describe TebakoRelease::Signer do
     SignSpecAsset.new(id, name, "sha256:#{Digest::SHA256.hexdigest("BYTES-#{name}")}", updated_at, "u/#{name}")
   end
 
-  def signer_for(assets, env: enabled_env, executor: FakeSignExecutor.new)
+  # The values a flag carries across the recorded sign calls.
+  def flag_values(sign_calls, flag)
+    sign_calls.filter_map do |argv, _|
+      index = argv.index(flag)
+      argv[index + 1] if index
+    end
+  end
+
+  def signer_for(assets, env: enabled_env, executor: FakeSignExecutor.new, pqc_served: nil)
+    executor = FakeSignExecutor.new(pqc_served: pqc_served) unless pqc_served.nil?
     client = FakeSignClient.new(release: release, assets: assets,
                                 tool_release: tool_release, tool_assets: tool_assets)
     [TebakoRelease::Signer.new(client: client, executor: executor, env: env), client, executor]
@@ -319,6 +335,79 @@ RSpec.describe TebakoRelease::Signer do
     expect(client.deletes).to contain_exactly(4)
     # Every upload is the plain-text detached signature shape.
     expect(client.uploads.map { |u| u[:content_type] }.uniq).to eq(["text/plain"])
+  end
+
+  describe "the pqc arm (the dual-signature transition)" do
+    let(:new) { Time.utc(2026, 9, 9) }
+    let(:old) { Time.utc(2026, 9, 1) }
+    let(:pqc_env) { enabled_env.merge("TEBAKO_PQC_RELEASE_SIGNING_KEY" => Base64.strict_encode64("PQC-KEY-BYTES")) }
+
+    it "is inert while TEBAKO_PQC_RELEASE_SIGNING_KEY is unset — the pass is exactly what it was" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      signer, client, executor = signer_for(assets)
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(executor.calls.none? { |argv, _| argv.include?("--pqc-key-file") }).to be(true)
+      expect(client.uploads.map { |u| u[:name] }).to contain_exactly("pkg-a.asc")
+    end
+
+    it "signs both arms with two keys, probes the arm first, and converges both sidecars" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new), asset(2, "pkg-b", new), asset(3, "pkg-b.asc", old)]
+      signer, client, executor = signer_for(assets, env: pqc_env)
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      # The probe runs through the pass's own flags, then every target
+      # carries both keys.
+      sign_calls = executor.calls.select { |argv, _| argv[1] == "sign" }
+      expect(sign_calls.first[0].last).to eq("probe.bin")
+      expect(sign_calls.drop(1).map { |argv, _| argv.last }).to contain_exactly("pkg-a", "pkg-b")
+      expect(sign_calls.all? { |argv, _| argv.include?("--pqc-key-file") }).to be(true)
+      key_files = flag_values(sign_calls, "--key-file")
+      pqc_files = flag_values(sign_calls, "--pqc-key-file")
+      expect(key_files.uniq.map { |f| File.basename(f) }).to eq(["release-key.asc"])
+      expect(pqc_files.uniq.map { |f| File.basename(f) }).to eq(["release-pqc-key.asc"])
+      expect(key_files.uniq).not_to eq(pqc_files.uniq)
+      expect(client.uploads.map { |u| u[:name] })
+        .to contain_exactly("pkg-a.asc", "pkg-a.pqc.asc", "pkg-b.asc", "pkg-b.pqc.asc")
+    end
+
+    it "signs classical-only, once said, when the runner's tool cannot serve the arm" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new), asset(2, "pkg-a.asc", new)]
+      signer, client, executor = signer_for(assets, env: pqc_env, pqc_served: false)
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      # An absent .pqc.asc must not make a converged target stale.
+      expect(executor.sign_calls).to contain_exactly("probe.bin")
+      expect(client.uploads).to be_empty
+    end
+
+    it "holds the .pqc.asc to the stale rule only when the arm is served" do
+      assets = [asset(1, "both", new), asset(2, "both.asc", new), asset(3, "both.pqc.asc", new),
+                asset(4, "classical-only", new), asset(5, "classical-only.asc", new)]
+      signer, = signer_for(assets)
+      expect(signer.stale_targets(%w[both classical-only], assets)).to be_empty
+      expect(signer.stale_targets(%w[both classical-only], assets, pqc: true))
+        .to contain_exactly("classical-only")
+      expect(signer.stale_targets(%w[both], [assets[0], assets[1], asset(6, "both.pqc.asc", old)], pqc: true))
+        .to contain_exactly("both")
+    end
+
+    it "fails named when the pqc secret is not valid base64" do
+      signer, = signer_for([], env: pqc_env.merge("TEBAKO_PQC_RELEASE_SIGNING_KEY" => "!!! not base64 !!!"))
+      allow(signer).to receive(:find_release).and_return(release)
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /TEBAKO_PQC_RELEASE_SIGNING_KEY secret is not valid base64/)
+    end
   end
 
   it "signs the leg's local bytes without a download when they hash to the listing's digest" do
