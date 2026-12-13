@@ -327,6 +327,25 @@ RSpec.describe TebakoRelease::Signer do
     )
   end
 
+  # tebako-runtime-ruby#389: the SBOM documents ride under their
+  # package's stem (`<served-exe-name>.cdx.json`, `<image>.cdx.json`), so
+  # the in-leg sign pass covers them — the every-served-name rule (spec
+  # 09 §5) with no signer change.
+  it "targets the SBOM documents under their package's stem" do
+    stem = "tebako-runtime-9.9.9-3.3.12-linux-gnu-x86_64"
+    windows = "tebako-runtime-9.9.9-3.3.12-windows-ucrt64"
+    signer, = signer_for([], env: enabled_env.merge("SIGN_ONLY_STEMS" => "#{stem}, #{windows}"))
+    names = [stem, "#{stem}.cdx.json", "#{stem}.tfs", "#{stem}.tfs.cdx.json",
+             "#{stem}.cdx.json.asc",
+             "#{windows}.exe", "#{windows}.exe.cdx.json",
+             # Another package's SBOM: outside this leg's stems.
+             "tebako-runtime-9.9.9-4.0.6-macos-arm64.cdx.json"]
+    expect(signer.signature_targets(names)).to eq(
+      [stem, "#{stem}.cdx.json", "#{stem}.tfs", "#{stem}.tfs.cdx.json",
+       "#{windows}.exe", "#{windows}.exe.cdx.json"]
+    )
+  end
+
   it "re-signs only assets whose .asc is absent or older than the asset" do
     old = Time.utc(2026, 9, 1)
     new = Time.utc(2026, 9, 9)
