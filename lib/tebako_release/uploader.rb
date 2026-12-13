@@ -85,6 +85,15 @@ module TebakoRelease
     SHARD_SUFFIX = ".manifest.json"
     SIDECAR_SUFFIX = ".sha256"
 
+    # The CycloneDX SBOM documents (tebako-runtime-ruby#389): the exe's
+    # link-unit crate inventory (FLOWED verbatim from the pinned
+    # tamatebako/tebako release by the build leg — SSOT, never
+    # re-authored) and the env image's inventory (generated in-leg by
+    # the pinned tebako CLI), staged beside the payloads as
+    # `<served-exe-name>.cdx.json` / `<image>.cdx.json`. Derivable
+    # metadata, never payload bytes.
+    SBOM_SUFFIX = ".cdx.json"
+
     # Upload-sized request timeouts: the release assets are 50–200 MB and
     # the runner→uploads.github.com link has written slower than the
     # 60 s Faraday default twice in one publish day (the v0.16.3 gnu/musl
@@ -501,7 +510,7 @@ module TebakoRelease
       nil
     end
 
-    def manifest_entry(package, image = nil, dll = nil, bundle: nil) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength, Metrics/CyclomaticComplexity
+    def manifest_entry(package, image = nil, dll = nil, bundle: nil) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       runtime_version, platform = parse_package_filename(package.basename.to_s)
       contract = contract_sidecar(package)
       filename = package.basename.to_s
@@ -539,6 +548,14 @@ module TebakoRelease
         # the bundle — the lazy arm's gate on bundle-declaring shards
         # (spec 39 §7). Never emitted on bundle-only lines.
         entry[:per_file_assets] = true if bundle && copublish?
+        # The additive SBOM pins (runtime-manifest MINOR 3,
+        # tebako-runtime-ruby#389): present only when the build leg
+        # staged the documents beside the payloads — a pre-SBOM shard
+        # carries no block and keeps auditing green (the additive-key
+        # compat rule). Set before declare_signatures: the served
+        # documents join the every-served-name rule (spec 09 §5).
+        sbom = sbom_entry(package, image)
+        entry[:sbom] = sbom unless sbom.empty?
         declare_signatures(entry)
       end
     end
@@ -588,6 +605,47 @@ module TebakoRelease
       @staged_blksums ||= {}
     end
 
+    # The additive sbom block (runtime-manifest MINOR 3): {exe:, image:},
+    # each facet present only when its document is staged beside the
+    # payload. The exe document is the link unit's CycloneDX capture,
+    # FLOWED verbatim from the pinned tamatebako/tebako release by the
+    # build leg (SSOT — never re-authored here); the image document is
+    # the env image's inventory, generated in-leg by the pinned tebako
+    # CLI. Both are derivable documents over bytes the payloads already
+    # pin — never payload bytes of their own.
+    def sbom_entry(package, image)
+      {}.tap do |sbom|
+        exe_sbom = staged_sbom_for(package)
+        sbom[:exe] = register_sbom(exe_sbom) if exe_sbom
+        image_sbom = image && staged_sbom_for(image)
+        sbom[:image] = register_sbom(image_sbom) if image_sbom
+      end
+    end
+
+    # The staged CycloneDX document beside a payload artifact — one
+    # grammar: the served artifact's name plus the suffix
+    # (`<served-exe-name>.cdx.json`, `<image>.cdx.json`). nil when the
+    # leg staged none (a pre-SBOM leg publishes exactly its previous
+    # shape).
+    def staged_sbom_for(artifact)
+      path = Pathname.new("#{artifact}#{SBOM_SUFFIX}")
+      path.file? ? path : nil
+    end
+
+    # The {filename, sha256} pin of a staged document, registered for
+    # the upload lane (entries are built before uploads in every publish
+    # shape, so a declared document is always staged).
+    def register_sbom(path)
+      staged_sboms[path.basename.to_s] = path
+      { filename: path.basename.to_s, sha256: Digest::SHA256.file(path).hexdigest }
+    end
+
+    # The staged SBOM document paths this invocation registered, keyed
+    # by asset name — the upload lane's source (mirrors staged_blksums).
+    def staged_sboms
+      @staged_sboms ||= {}
+    end
+
     # Spec 13 §2a / spec 09 §5: on signing-enabled lines every artifact the
     # entry SERVES declares its own `signature` block — {keyid, asc}: the
     # signer's 16-lowercase-hex PRIMARY keyid (spec 09 §9) and the exact
@@ -600,6 +658,10 @@ module TebakoRelease
 
       keyid = signing_keyid
       declare_bundle_signature(entry, keyid) if entry[:bundle]
+      # The SBOM documents are served standalone in BOTH eras (never
+      # bundle members), so the every-served-name rule covers them even
+      # on bundle-only lines.
+      declare_sbom_signatures(entry, keyid)
       # Bundle-only lines serve no other payload asset — declaring the
       # members' .ascs there would be an invalid signing state (spec 09
       # §4). A co-published line (spec 36 §3, the shard's per_file_assets
@@ -620,6 +682,14 @@ module TebakoRelease
     # lines add the per-file declarations on top (declare_signatures).
     def declare_bundle_signature(entry, keyid)
       entry[:bundle][:signature] = { keyid: keyid, asc: "#{entry[:bundle][:filename]}.asc" }
+    end
+
+    # The declared SBOM documents' signature declarations
+    # (runtime-manifest MINOR 3): each signs as its own served name.
+    def declare_sbom_signatures(entry, keyid)
+      (entry[:sbom] || {}).each_value do |block|
+        block[:signature] = { keyid: keyid, asc: "#{block[:filename]}.asc" }
+      end
     end
 
     # The signing arm (spec 09 §5's house style): TEBAKO_RELEASE_SIGNING_ENABLED=true
@@ -945,6 +1015,7 @@ module TebakoRelease
       bundles.each_value { |bundle| upload_package(release, bundle) }
       packages.each { |package| upload_package(release, package) } if copublish?
       upload_blksum_sidecars(release, entries)
+      upload_sbom_documents(release, entries)
       entries.each { |entry| ensure_package_metadata(release, entry) }
       print_settled_summary
     end
@@ -1016,6 +1087,7 @@ module TebakoRelease
     def publish_release(release, packages, entries)
       packages.each { |package| upload_package(release, package) }
       upload_blksum_sidecars(release, entries)
+      upload_sbom_documents(release, entries)
       entries.each { |entry| ensure_package_metadata(release, entry) }
       print_settled_summary
     end
@@ -1041,6 +1113,47 @@ module TebakoRelease
       end
     end
 
+    # The SBOM documents (runtime-manifest MINOR 3) ride along in BOTH
+    # publish eras as STANDALONE assets — never bundle members — exactly
+    # like the blksum sidecars; unlike them they ride the METADATA
+    # replace lane (ensure_metadata_asset): an SBOM is a derivable
+    # document, and a re-run that re-derives one over unchanged payload
+    # bytes (a generator bump) must converge the served document — the
+    # byte-immutable payload keep would pin an SBOM describing stale
+    # bytes. Uploaded before the metadata so the shard that pins a name
+    # never precedes the asset. A settled package is SKIPPED: its fresh
+    # documents describe bytes that did not land, and its shard reverts
+    # to the previous entry — which drops the fresh sbom block for a
+    # pre-SBOM previous (byte-truthful: never pin, never serve, a
+    # document the served bytes are not described by).
+    def upload_sbom_documents(release, entries)
+      entries.each do |entry|
+        next if settled?(entry[:filename])
+
+        sbom_filenames(entry).each do |name|
+          ensure_metadata_asset(release, name, staged_sbom(name).binread)
+        end
+      end
+    end
+
+    # The staged path of a declared SBOM document — declared implies
+    # staged (registration happens at entry-build time, before any
+    # upload), so a miss is a machinery bug, named.
+    def staged_sbom(name)
+      path = staged_sboms[name]
+      return path if path
+
+      raise Error, "the SBOM document #{name} was declared but never staged — " \
+                   "the build leg stages it beside the payload; this is a machinery bug"
+    end
+
+    # The SBOM asset names an entry declares (the additive sbom block's
+    # values; symbol-keyed — fresh entries and deep-symbolized previous
+    # ones alike).
+    def sbom_filenames(entry)
+      (entry[:sbom] || {}).values.map { |block| block[:filename] }
+    end
+
     # The package's metadata assets, byte-truthful for the SERVED bytes: a
     # settled package (the byte-immutable keep, or a wedged recovery
     # replace) publishes the PREVIOUS entry's shard and sidecars — the
@@ -1062,11 +1175,13 @@ module TebakoRelease
     # the members ARE served standalone beside the bundle and earn theirs.
     # Both eras: the derived blksum sidecar (spec 39 §3) IS a served
     # standalone asset, so it earns its own .sha256 sidecar like
-    # every served name.
+    # every served name. The declared SBOM documents (runtime-manifest
+    # MINOR 3) are likewise served standalone in both eras and earn
+    # theirs.
     def metadata_assets(entry)
       served = bundle_metadata(entry)
       served.merge!(per_file_metadata(entry)) unless entry[:bundle] && !entry[:per_file_assets]
-      served.merge(blksum_metadata(entry))
+      served.merge(blksum_metadata(entry)).merge(sbom_metadata(entry))
     end
 
     def bundle_metadata(entry)
@@ -1090,6 +1205,13 @@ module TebakoRelease
     def blksum_metadata(entry)
       block = entry.dig(:image, :blksum)
       block ? { block[:filename] => block[:sha256] } : {}
+    end
+
+    # The declared SBOM documents' name -> sha256 pairs (the additive
+    # sbom block, runtime-manifest MINOR 3); a pre-SBOM entry declares
+    # nothing and earns nothing (byte-truthful metadata).
+    def sbom_metadata(entry)
+      (entry[:sbom] || {}).values.to_h { |block| [block[:filename], block[:sha256]] }
     end
 
     def shard_name_for(entry)
@@ -1345,13 +1467,15 @@ module TebakoRelease
     # The blksum sidecar (spec 39 §3) is expected ONLY when the package's
     # shard declares the `image.blksum` pin — a pre-blksum release's audit
     # stays green (the additive-key compat rule), and a missing shard
-    # reports its own gap only.
+    # reports its own gap only. The shard-declared SBOM documents
+    # (runtime-manifest MINOR 3) follow the same rule.
     def missing_package_assets(release, present, name, require_signatures: false)
       return missing_bundle_assets(release, present, name, require_signatures: require_signatures) if bundle_publish?
 
       exe = [name, "#{name}.exe"].find { |candidate| present.include?(candidate) }
       landed, missing = expected_facets(name).partition { |facet| present.include?(facet) }
-      landed, missing = split_blksum_expectation(served_shard(release, present, name), present, landed, missing)
+      shard = served_shard(release, present, name)
+      landed, missing = split_additive_expectations(shard, present, landed, missing)
       missing.unshift(name) unless exe
       return missing if exe.nil?
 
@@ -1363,7 +1487,8 @@ module TebakoRelease
     # (plus an .asc of each on signing-enabled audits). The declared
     # blksum sidecar (spec 39 §3) is a standalone served asset in this
     # era too — expected, with its own metadata, when the shard pins it —
-    # and a shard carrying the co-publish witness (spec 36 §3's
+    # and the shard-declared SBOM documents (runtime-manifest MINOR 3)
+    # likewise; a shard carrying the co-publish witness (spec 36 §3's
     # per_file_assets) owes the standalone per-file assets beside the
     # bundle.
     def missing_bundle_assets(release, present, name, require_signatures: false)
@@ -1371,9 +1496,17 @@ module TebakoRelease
       return [bundle] unless present.include?(bundle)
 
       shard = served_shard(release, present, name)
-      landed, missing = split_blksum_expectation(shard, present, [bundle], [])
+      landed, missing = split_additive_expectations(shard, present, [bundle], [])
       landed, missing = split_copublish_expectation(shard, present, name, landed, missing)
       missing + missing_metadata(present, name, landed, require_signatures: require_signatures)
+    end
+
+    # The shard-declared additive asset expectations (the blksum sidecar
+    # pin, the SBOM documents): each declared name joins the landed set
+    # when present, the missing set when not.
+    def split_additive_expectations(shard, present, landed, missing)
+      landed, missing = split_blksum_expectation(shard, present, landed, missing)
+      split_sbom_expectation(shard, present, landed, missing)
     end
 
     # The shard-declared blksum expectation (spec 39 §3): the shard is the
@@ -1394,6 +1527,29 @@ module TebakoRelease
       else
         [landed, missing + [declared]]
       end
+    end
+
+    # The shard-declared SBOM expectation (runtime-manifest MINOR 3):
+    # like the blksum pin, the shard is the declaration's only authority
+    # (the additive `sbom` block) — a pre-SBOM shard expects nothing (the
+    # additive-key compat rule), and a missing shard reports its own gap
+    # only. A DECLARED document that never landed reports its own name;
+    # its sidecar/.asc cascade rides the landed set (one error per gap).
+    def split_sbom_expectation(shard, present, landed, missing)
+      declared = shard_sbom_filenames(shard)
+      return [landed, missing] if declared.empty?
+
+      landed_now, gaps = declared.partition { |name| present.include?(name) }
+      [landed + landed_now, missing + gaps]
+    end
+
+    # The SBOM document names a served shard declares (string-keyed JSON
+    # — the audit's shard read); [] for a pre-SBOM or missing shard.
+    def shard_sbom_filenames(shard)
+      sbom = shard&.dig("sbom")
+      return [] unless sbom.is_a?(Hash)
+
+      [sbom.dig("exe", "filename"), sbom.dig("image", "filename")].compact
     end
 
     # The shard-witnessed co-publish expectation (spec 36 §3): a shard
@@ -1999,13 +2155,15 @@ module TebakoRelease
     # `.abi` sidecars (the runtime's platform string), `.contract.yaml`
     # sidecars (the era-2 release card provenance), `.sha256` markers
     # (the image's store-layout trust anchor, spec 22 §6 — the boot
-    # smoke's image-key input) and `.blksum.json` sidecars (the spec 39 §3
+    # smoke's image-key input), `.blksum.json` sidecars (the spec 39 §3
     # derivation staged beside its image at entry-build time — still in
-    # the directory when a re-run validates) are manifest inputs / build
-    # outputs read in place — never packages of their own.
+    # the directory when a re-run validates) and `.cdx.json` SBOM
+    # documents (runtime-manifest MINOR 3 — staged beside their payloads
+    # by the build leg, still in the directory on a re-run) are manifest
+    # inputs / build outputs read in place — never packages of their own.
     def support_file?(path)
       path.extname == ".abi" || path.extname == ".sha256" ||
-        path.basename.to_s.end_with?(CONTRACT_SIDECAR_SUFFIX) ||
+        path.basename.to_s.end_with?(CONTRACT_SIDECAR_SUFFIX, SBOM_SUFFIX) ||
         Blksum.blksum_file?(path)
     end
   end

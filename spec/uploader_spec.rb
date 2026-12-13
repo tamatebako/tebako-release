@@ -278,7 +278,8 @@ RSpec.describe TebakoRelease::Uploader do
   def package(name, contents = name)
     @dir.join(name).tap do |path|
       path.write(contents)
-      unless name.end_with?(".tfs", ".dll", ".abi", TebakoRelease::Uploader::CONTRACT_SIDECAR_SUFFIX)
+      unless name.end_with?(".tfs", ".dll", ".abi", TebakoRelease::Uploader::CONTRACT_SIDECAR_SUFFIX,
+                            TebakoRelease::Uploader::SBOM_SUFFIX)
         write_contract_sidecar(path)
       end
     end
@@ -364,6 +365,56 @@ RSpec.describe TebakoRelease::Uploader do
 
     expect(entries.size).to eq(1)
     expect(entries.first).not_to have_key(:image)
+  end
+
+  # tebako-runtime-ruby#389 (runtime-manifest MINOR 3): the staged
+  # CycloneDX documents pin into the additive sbom block — the exe's
+  # link-unit capture flowed verbatim from the pinned tebako release,
+  # the env image's inventory generated in-leg; each facet present only
+  # when its document is staged.
+  it "pins the staged SBOM documents as an additive sbom block" do
+    exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+    img = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs")
+    exe_doc = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.cdx.json")
+    img_doc = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs.cdx.json")
+
+    entry = manager.build_manifest_entries([exe, img]).first
+
+    expect(entry[:sbom]).to eq(
+      exe: { filename: exe_doc.basename.to_s, sha256: Digest::SHA256.file(exe_doc).hexdigest },
+      image: { filename: img_doc.basename.to_s, sha256: Digest::SHA256.file(img_doc).hexdigest }
+    )
+  end
+
+  it "omits the sbom block when the leg staged no SBOM documents (the additive-key compat rule)" do
+    exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+    img = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs")
+
+    entry = manager.build_manifest_entries([exe, img]).first
+
+    expect(entry).not_to have_key(:sbom)
+  end
+
+  it "pins only the staged half when one SBOM document is missing" do
+    exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+    img = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs")
+    exe_doc = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.cdx.json")
+
+    entry = manager.build_manifest_entries([exe, img]).first
+
+    expect(entry[:sbom].keys).to eq([:exe])
+    expect(entry[:sbom][:exe][:filename]).to eq(exe_doc.basename.to_s)
+  end
+
+  it "names the windows exe SBOM after the served exe (<name>.exe.cdx.json)" do
+    exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-windows-ucrt64.exe")
+    img = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-windows-ucrt64.tfs")
+    package("tebako-runtime-#{SPEC_VERSION}-3.3.7-windows-ucrt64.exe.cdx.json")
+
+    entry = manager.build_manifest_entries([exe, img]).first
+
+    expect(entry[:sbom][:exe][:filename])
+      .to eq("tebako-runtime-#{SPEC_VERSION}-3.3.7-windows-ucrt64.exe.cdx.json")
   end
 
   it "folds the sibling .dll into the windows package entry as an additive dll key (issue 40)" do
@@ -554,6 +605,26 @@ RSpec.describe TebakoRelease::Uploader do
     with_packages do
       packages = manager.validate_packages_directory
       expect(packages.map(&:extname)).not_to include(".sha256")
+    end
+  end
+
+  # tebako-runtime-ruby#389: a staged SBOM document is a build output
+  # read in place — never a package of its own. (Before support_file?
+  # learned the suffix, a staged .cdx.json survived the reject and
+  # partition_packages filed it as an EXECUTABLE.)
+  it "never treats .cdx.json SBOM documents as packages" do
+    dir = @dir.join("runtime-packages")
+    dir.mkdir
+    dir.join("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64").write("exe")
+    dir.join("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs").write("image")
+    dir.join("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.cdx.json").write('{"bomFormat":"CycloneDX"}')
+    dir.join("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs.cdx.json").write('{"bomFormat":"CycloneDX"}')
+
+    with_packages do
+      packages = manager.validate_packages_directory
+      expect(packages.map { |path| path.basename.to_s })
+        .to contain_exactly("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64",
+                            "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs")
     end
   end
 
@@ -812,6 +883,80 @@ RSpec.describe TebakoRelease::Uploader do
         expect { fake_manager.verify_completeness(release) }
           .to raise_error(/incomplete.*1 missing/)
           .and output(/Missing asset: #{Regexp.escape("#{stem}.manifest.json")}/).to_stdout
+      end
+    end
+
+    # tebako-runtime-ruby#389 (runtime-manifest MINOR 3): the shard is
+    # the declaration's only authority — the SBOM documents (with their
+    # own sidecars, and their .asc on signing lines) are expected exactly
+    # when the shard declares the additive sbom block.
+    describe "the sbom expectation (runtime-manifest MINOR 3)" do
+      let(:exe_doc) { "#{stem}.cdx.json" }
+      let(:img_doc) { "#{stem}.tfs.cdx.json" }
+      let(:sbom_block) do
+        { "exe" => { "filename" => exe_doc, "sha256" => "b" * 64 },
+          "image" => { "filename" => img_doc, "sha256" => "d" * 64 } }
+      end
+      let(:sbom_assets) { [exe_doc, "#{exe_doc}.sha256", img_doc, "#{img_doc}.sha256"] }
+
+      def declare_sbom(block)
+        shard = { "filename" => stem, "image" => { "filename" => "#{stem}.tfs" } }
+        shard["sbom"] = block if block
+        store.set_content("https://download.test/#{stem}.manifest.json", JSON.generate(shard))
+      end
+
+      def land(*names)
+        names.each { |name| store.assets << FakeAsset.new(store.assets.size + 1, name, "https://download.test/#{name}") }
+      end
+
+      it "expects the declared documents and their sidecars — and passes when all landed" do
+        declare_sbom(sbom_block)
+        land(*(expected + sbom_assets))
+
+        expect { fake_manager.verify_completeness(release) }.not_to raise_error
+      end
+
+      it "fails loud when a declared document never landed (its own name only — no cascade)" do
+        declare_sbom(sbom_block)
+        land(*(expected + [exe_doc, "#{exe_doc}.sha256"]))
+
+        expect { fake_manager.verify_completeness(release) }
+          .to raise_error(/incomplete.*1 missing/)
+          .and output(/Missing asset: #{Regexp.escape(img_doc)}/).to_stdout
+      end
+
+      it "fails loud when a landed document's sidecar never landed" do
+        declare_sbom(sbom_block)
+        land(*(expected + [exe_doc, "#{exe_doc}.sha256", img_doc]))
+
+        expect { fake_manager.verify_completeness(release) }
+          .to raise_error(/incomplete.*1 missing/)
+          .and output(/Missing asset: #{Regexp.escape("#{img_doc}.sha256")}/).to_stdout
+      end
+
+      it "passes a signing-line audit when every declared document carries its .asc" do
+        declare_sbom(sbom_block)
+        all = expected + sbom_assets
+        land(*(all + all.map { |name| "#{name}.asc" }))
+
+        expect { fake_manager.verify_completeness(release, require_signatures: true) }.not_to raise_error
+      end
+
+      it "fails loud when a declared document's .asc is missing on a signing line" do
+        declare_sbom(sbom_block)
+        all = expected + sbom_assets
+        land(*(all + all.map { |name| "#{name}.asc" } - ["#{img_doc}.asc"]))
+
+        expect { fake_manager.verify_completeness(release, require_signatures: true) }
+          .to raise_error(/incomplete.*1 missing/)
+          .and output(/Missing asset: #{Regexp.escape("#{img_doc}.asc")}/).to_stdout
+      end
+
+      it "expects nothing of a pre-SBOM shard (the additive-key compat rule)" do
+        declare_sbom(nil)
+        land(*expected)
+
+        expect { fake_manager.verify_completeness(release) }.not_to raise_error
       end
     end
   end
@@ -1754,7 +1899,7 @@ RSpec.describe TebakoRelease::Uploader do
       names.each do |name|
         path = dir.join(name)
         path.write("bytes-of-#{name}")
-        write_contract_sidecar(path) unless name.end_with?(".tfs")
+        write_contract_sidecar(path) unless name.end_with?(".tfs", TebakoRelease::Uploader::SBOM_SUFFIX)
       end
     end
 
@@ -1783,6 +1928,110 @@ RSpec.describe TebakoRelease::Uploader do
       expect(shard["image"]["blksum"]["sha256"]).to eq(Digest::SHA256.hexdigest(blksum_bytes))
       expect(store.content_for("https://download.test/#{stem}.tfs.blksum.json.sha256"))
         .to eq("#{Digest::SHA256.hexdigest(blksum_bytes)}  #{stem}.tfs.blksum.json\n")
+    end
+
+    # tebako-runtime-ruby#389 (runtime-manifest MINOR 3): the staged SBOM
+    # documents upload AHEAD of the shard that pins them, each earning
+    # its own .sha256 sidecar.
+    it "publishes the staged SBOM documents ahead of the shard that pins them" do
+      stage_packages("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.cdx.json",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs.cdx.json")
+
+      with_packages { fake_manager.process_release }
+
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      expect(store.uploads).to contain_exactly(stem, "#{stem}.tfs", "#{stem}.tfs.blksum.json",
+                                               "#{stem}.cdx.json", "#{stem}.tfs.cdx.json",
+                                               "#{stem}.manifest.json", "#{stem}.sha256", "#{stem}.tfs.sha256",
+                                               "#{stem}.tfs.blksum.json.sha256",
+                                               "#{stem}.cdx.json.sha256", "#{stem}.tfs.cdx.json.sha256")
+      # The shard that pins a name never precedes the asset.
+      expect(store.uploads.index("#{stem}.manifest.json"))
+        .to be > store.uploads.index("#{stem}.cdx.json")
+      expect(store.uploads.index("#{stem}.manifest.json"))
+        .to be > store.uploads.index("#{stem}.tfs.cdx.json")
+
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard["sbom"]["exe"])
+        .to eq("filename" => "#{stem}.cdx.json",
+               "sha256" => Digest::SHA256.hexdigest("bytes-of-#{stem}.cdx.json"))
+      expect(shard["sbom"]["image"])
+        .to eq("filename" => "#{stem}.tfs.cdx.json",
+               "sha256" => Digest::SHA256.hexdigest("bytes-of-#{stem}.tfs.cdx.json"))
+      expect(store.content_for("https://download.test/#{stem}.cdx.json.sha256"))
+        .to eq("#{Digest::SHA256.hexdigest("bytes-of-#{stem}.cdx.json")}  #{stem}.cdx.json\n")
+      expect(store.content_for("https://download.test/#{stem}.tfs.cdx.json.sha256"))
+        .to eq("#{Digest::SHA256.hexdigest("bytes-of-#{stem}.tfs.cdx.json")}  #{stem}.tfs.cdx.json\n")
+    end
+
+    # SBOMs are derivable documents: they ride the metadata replace lane,
+    # never the byte-immutable payload keep — a re-run that re-derives
+    # one over unchanged payload bytes (a generator bump) converges the
+    # served document instead of keeping a document describing stale
+    # bytes.
+    it "replaces a stale served SBOM document instead of keeping it (the metadata replace lane)" do
+      stage_packages("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs.cdx.json")
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      store.assets << FakeAsset.new(7, "#{stem}.tfs.cdx.json", "https://download.test/#{stem}.tfs.cdx.json")
+                               .tap { |asset| asset.digest = "sha256:#{Digest::SHA256.hexdigest("stale sbom bytes")}" }
+
+      with_packages { fake_manager.process_release }
+
+      expect(store.deletes).to include(7)
+      expect(store.content_for("https://download.test/#{stem}.tfs.cdx.json"))
+        .to eq("bytes-of-#{stem}.tfs.cdx.json")
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard["sbom"].keys).to eq(["image"])
+    end
+
+    # Spec 09 §5's every-served-name rule covers the SBOM documents.
+    it "declares the SBOM documents' signatures when armed" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      stage_packages(stem, "#{stem}.tfs", "#{stem}.cdx.json", "#{stem}.tfs.cdx.json")
+
+      with_packages { fake_manager.process_release }
+
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard["sbom"]["exe"]["signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.cdx.json.asc")
+      expect(shard["sbom"]["image"]["signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.tfs.cdx.json.asc")
+    end
+
+    # The settled-revert rule: a package that kept its previous bytes
+    # reverts to the previous entry — a pre-SBOM entry declares nothing,
+    # so the fresh SBOM documents neither upload nor pin (byte-truthful:
+    # they describe the fresh bytes, which did not land).
+    it "a settled package serves no fresh SBOMs and its shard drops the fresh block" do
+      stage_packages("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.cdx.json",
+                     "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64.tfs.cdx.json")
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      store.assets << FakeAsset.new(7, stem, "https://download.test/#{stem}")
+      store.assets << FakeAsset.new(8, "#{stem}.tfs", "https://download.test/#{stem}.tfs")
+      store.manifest_json = JSON.generate(
+        [{ "tebako_version" => SPEC_VERSION, "filename" => stem, "platform" => "macos-arm64",
+           "sha256" => "e" * 64, "size_bytes" => 1,
+           "image" => { "filename" => "#{stem}.tfs", "sha256" => "1" * 64, "size_bytes" => 1 } }]
+      )
+      store.assets << FakeAsset.new(90, "manifest.json", "https://download.test/manifest.json")
+
+      with_packages do
+        expect { fake_manager.process_release }.to output(/keeping the previous asset/).to_stdout
+      end
+
+      expect(store.uploads).not_to include("#{stem}.cdx.json", "#{stem}.tfs.cdx.json",
+                                           "#{stem}.cdx.json.sha256", "#{stem}.tfs.cdx.json.sha256")
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard).not_to have_key("sbom")
+      expect(shard["sha256"]).to eq("e" * 64)
     end
 
     # The 0.16.6 re-publish end-to-end: the release already carries the
@@ -2193,7 +2442,7 @@ RSpec.describe TebakoRelease::Uploader do
       names.each do |name|
         path = dir.join(name)
         path.write("bytes-of-#{name}")
-        write_contract_sidecar(path) unless name.end_with?(".tfs", ".dll")
+        write_contract_sidecar(path) unless name.end_with?(".tfs", ".dll", TebakoRelease::Uploader::SBOM_SUFFIX)
       end
     end
 
@@ -2298,6 +2547,88 @@ RSpec.describe TebakoRelease::Uploader do
         .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.tar.gz.asc")
       expect(shard).not_to have_key("signature")
       expect(shard["image"]).not_to have_key("signature")
+    end
+
+    # tebako-runtime-ruby#389 (runtime-manifest MINOR 3): the SBOM
+    # documents ride along in the bundle era as STANDALONE assets —
+    # never bundle members — exactly like the blksum sidecar.
+    it "serves the staged SBOM documents standalone beside the bundle" do
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      stage_packages(stem, "#{stem}.tfs", "#{stem}.cdx.json", "#{stem}.tfs.cdx.json")
+
+      with_packages { fake_manager.process_release }
+
+      expect(store.uploads).to contain_exactly("#{stem}.tar.gz", "#{stem}.tar.gz.sha256", "#{stem}.manifest.json",
+                                               "#{stem}.tfs.blksum.json", "#{stem}.tfs.blksum.json.sha256",
+                                               "#{stem}.cdx.json", "#{stem}.cdx.json.sha256",
+                                               "#{stem}.tfs.cdx.json", "#{stem}.tfs.cdx.json.sha256")
+      members = read_bundle_bytes(store.content_for("https://download.test/#{stem}.tar.gz"))
+      expect(members.map(&:first)).to eq([stem, "#{stem}.tfs", "SHA256SUMS"])
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard["sbom"]["exe"])
+        .to eq("filename" => "#{stem}.cdx.json",
+               "sha256" => Digest::SHA256.hexdigest("bytes-of-#{stem}.cdx.json"))
+      expect(shard["sbom"]["image"])
+        .to eq("filename" => "#{stem}.tfs.cdx.json",
+               "sha256" => Digest::SHA256.hexdigest("bytes-of-#{stem}.tfs.cdx.json"))
+    end
+
+    # The every-served-name rule (spec 09 §5) covers the SBOM documents
+    # even on bundle-only lines: they are served standalone, so they
+    # declare their signatures ahead of the members' early return.
+    it "declares the SBOM documents' signatures on a bundle-only line too" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      stage_packages(stem, "#{stem}.tfs", "#{stem}.cdx.json", "#{stem}.tfs.cdx.json")
+
+      with_packages { fake_manager.process_release }
+
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard).not_to have_key("signature")
+      expect(shard["sbom"]["exe"]["signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.cdx.json.asc")
+      expect(shard["sbom"]["image"]["signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.tfs.cdx.json.asc")
+    end
+
+    it "audit expects the shard-declared SBOM documents alongside the bundle (runtime-manifest MINOR 3)" do
+      ENV["AUDIT_ONLY"] = "true"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      exe_doc = "#{stem}.cdx.json"
+      img_doc = "#{stem}.tfs.cdx.json"
+      store.set_content("https://download.test/#{stem}.manifest.json",
+                        JSON.generate("filename" => stem,
+                                      "sbom" => { "exe" => { "filename" => exe_doc, "sha256" => "b" * 64 },
+                                                  "image" => { "filename" => img_doc, "sha256" => "d" * 64 } }))
+      ["#{stem}.tar.gz", "#{stem}.tar.gz.sha256", "#{stem}.manifest.json",
+       exe_doc, "#{exe_doc}.sha256", img_doc, "#{img_doc}.sha256"]
+        .each_with_index { |name, index| store.assets << FakeAsset.new(index + 1, name, "https://download.test/#{name}") }
+
+      with_packages do
+        expect { fake_manager.process_release }.to output(/AUDIT mode/).to_stdout
+      end
+      expect(store.uploads).to be_empty
+    end
+
+    it "audit fails when a shard-declared SBOM document never landed (runtime-manifest MINOR 3)" do
+      ENV["AUDIT_ONLY"] = "true"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      exe_doc = "#{stem}.cdx.json"
+      img_doc = "#{stem}.tfs.cdx.json"
+      store.set_content("https://download.test/#{stem}.manifest.json",
+                        JSON.generate("filename" => stem,
+                                      "sbom" => { "exe" => { "filename" => exe_doc, "sha256" => "b" * 64 },
+                                                  "image" => { "filename" => img_doc, "sha256" => "d" * 64 } }))
+      ["#{stem}.tar.gz", "#{stem}.tar.gz.sha256", "#{stem}.manifest.json", exe_doc, "#{exe_doc}.sha256"]
+        .each_with_index { |name, index| store.assets << FakeAsset.new(index + 1, name, "https://download.test/#{name}") }
+
+      with_packages do
+        expect { fake_manager.process_release }
+          .to raise_error(/incomplete \(1 missing/)
+          .and output(/Missing asset: #{Regexp.escape(img_doc)}/).to_stdout
+      end
+      expect(store.uploads).to be_empty
     end
 
     it "audit mode passes on the bundle-era asset set (bundle + sidecar + shard)" do
