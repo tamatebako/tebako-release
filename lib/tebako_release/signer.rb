@@ -112,6 +112,9 @@ module TebakoRelease
     # sign-step class — the listing had converged, the download 404ed as
     # "no assets"); bounded re-asks, then the named failure stands.
     SERVED_BYTES_DELAYS = [5, 10, 20, 40, 80].freeze
+    # How many recent tool releases the signer walks for one that carries
+    # its tool (a tebako release publishes ~300 assets over tens of minutes).
+    TOOL_RELEASE_LOOKBACK = 8
 
     # The young-release wordings the download re-ask loop retries (the
     # operation class b): the name came FROM the release listing (or the
@@ -333,19 +336,10 @@ module TebakoRelease
     # provenance-pinned: downloaded with its .sha256 sidecar and executed
     # only when the digest matches.
     def fetch_verified_tool(work) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
-      latest = with_transient_retries("latest #{@config.tool_repo} release") do
-        @client.latest_release(@config.tool_repo)
-      end
-      names = with_transient_retries("tool release assets") { @client.release_assets(latest.url) }.map(&:name)
-      tool_name = names.find { |name| name.match?(tool_asset_pattern) }
-      unless tool_name
-        raise SigningGateError,
-              "NAMED FAILURE: no tebako-pkg #{tool_host_id} asset on #{latest.tag_name}"
-      end
-
+      release, tool_name = tool_release_with_asset
       tool_dir = work.join("tool")
       FileUtils.mkdir_p(tool_dir)
-      @executor.run("gh", "release", "download", latest.tag_name, "--repo", @config.tool_repo,
+      @executor.run("gh", "release", "download", release.tag_name, "--repo", @config.tool_repo,
                     "--pattern", tool_name, "--pattern", "#{tool_name}.sha256",
                     "--dir", tool_dir.to_s, "--clobber")
       tool = tool_dir.join(tool_name)
@@ -390,6 +384,66 @@ module TebakoRelease
     def stale_signature?(by_name, name, suffix)
       sidecar = by_name["#{name}#{suffix}"]
       sidecar.nil? || sidecar.updated_at < by_name.fetch(name).updated_at
+    end
+
+    # The newest tool release that actually CARRIES this host's tebako-pkg
+    # and its .sha256 sidecar — not simply the newest release. A release
+    # publishes its assets over tens of minutes after its object appears,
+    # and the ruby factory's v0.17.23 lost every macOS sign leg to exactly
+    # that window (its publish signed at 00:32Z against a tebako release
+    # published at 00:23Z: "NAMED FAILURE: no tebako-pkg linux-gnu-x86_64
+    # asset on v2.8.102"). The newest release is tried first and costs
+    # what it always did; only on a miss does the walk list the recent
+    # releases (one small call) and take the first that can be
+    # provenance-checked. Drafts are never a source.
+    def tool_release_with_asset # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+      latest = with_transient_retries("latest #{@config.tool_repo} release") do
+        @client.latest_release(@config.tool_repo)
+      end
+      name = tool_asset_on(latest)
+      return [latest, name] if name
+
+      tried = [latest.tag_name]
+      older_tool_releases(latest.tag_name).each do |release|
+        next if release.draft
+
+        tried << release.tag_name
+        name = tool_asset_on(release)
+        next unless name
+
+        announce_fallback(latest, release)
+        return [release, name]
+      end
+      raise SigningGateError,
+            "NAMED FAILURE: no tebako-pkg #{tool_host_id} asset (+ .sha256) on any of the " \
+            "latest #{tried.length} #{@config.tool_repo} release(s) (#{tried.join(", ")})"
+    end
+
+    # The host's tebako-pkg asset name on `release`, when the release
+    # carries it WITH its .sha256 sidecar (the provenance check's other
+    # half); nil otherwise.
+    def tool_asset_on(release)
+      names = with_transient_retries("tool release assets on #{release.tag_name}") do
+        @client.release_assets(release.url)
+      end.map(&:name)
+      name = names.find { |candidate| candidate.match?(tool_asset_pattern) }
+      return nil unless name
+      return nil unless names.include?("#{name}.sha256")
+
+      name
+    end
+
+    def announce_fallback(latest, chosen)
+      puts "#{latest.tag_name} carries no tebako-pkg #{tool_host_id} asset yet — taking " \
+           "#{chosen.tag_name} (a release publishes its assets over tens of minutes; the " \
+           "signer never depends on a half-published one)"
+    end
+
+    def older_tool_releases(latest_tag)
+      releases = with_transient_retries("recent #{@config.tool_repo} releases") do
+        @client.releases(@config.tool_repo, per_page: TOOL_RELEASE_LOOKBACK)
+      end
+      releases.reject { |release| release.tag_name == latest_tag }
     end
 
     # The backfill byte source: download the served asset and refuse to sign

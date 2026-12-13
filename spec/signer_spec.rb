@@ -12,7 +12,7 @@ require "tmpdir"
 # accepts any client/executor object, and every publish interaction
 # becomes observable through the fakes' public collections.
 SignSpecAsset = Struct.new(:id, :name, :digest, :updated_at, :url)
-SignSpecRelease = Struct.new(:url, :tag_name)
+SignSpecRelease = Struct.new(:url, :tag_name, :draft)
 
 # The Octokit stand-in: release listings per release URL, uploads and
 # deletes recorded AND reflected in the listing (an uploaded .asc joins
@@ -25,11 +25,14 @@ class FakeSignClient
   attr_reader :uploads, :deletes, :tags, :attempts
   attr_accessor :delete_propagation
 
-  def initialize(release:, assets:, tool_release:, tool_assets:) # rubocop:disable Metrics/MethodLength
+  def initialize(release:, assets:, tool_release:, tool_assets:, # rubocop:disable Metrics/MethodLength
+                 older_tool_releases: [])
     @release = release
     @assets = assets
     @tool_release = tool_release
     @tool_assets = tool_assets
+    # [{ release:, assets: }] — the releases below `tool_release`, newest first.
+    @older_tool_releases = older_tool_releases
     @uploads = []
     @deletes = []
     @tags = []
@@ -59,9 +62,18 @@ class FakeSignClient
     @tool_release
   end
 
+  def releases(_repo, per_page: 8)
+    attempt(:releases)
+    ([@tool_release] + @older_tool_releases.map { |entry| entry[:release] }).take(per_page)
+  end
+
   def release_assets(url)
     attempt(:release_assets)
-    url == @release.url ? @assets : @tool_assets
+    return @assets if url == @release.url
+
+    older = @older_tool_releases.find { |entry| entry[:release].url == url }
+
+    older ? older[:assets] : @tool_assets
   end
 
   # The single-asset existence/digest read the convergence poll rides.
@@ -347,6 +359,79 @@ RSpec.describe TebakoRelease::Signer do
     expect(client.deletes).to contain_exactly(4)
     # Every upload is the plain-text detached signature shape.
     expect(client.uploads.map { |u| u[:content_type] }.uniq).to eq(["text/plain"])
+  end
+
+  describe "the signing tool's release" do
+    let(:new) { Time.utc(2026, 9, 9) }
+    let(:half_published) { SignSpecRelease.new("https://api.test/releases/9", "v2.8.102") }
+    let(:complete) { SignSpecRelease.new("https://api.test/releases/8", "v2.8.100") }
+    let(:draft) { SignSpecRelease.new("https://api.test/releases/7", "v2.8.103", true) }
+    let(:named_miss) do
+      "no tebako-pkg linux-gnu-x86_64 asset (+ .sha256) on any of the latest 2 " \
+        "tamatebako/tebako release(s) (v2.8.102, v2.8.100)"
+    end
+
+    def sign_with(tool_release:, tool_assets:, older:)
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      client = FakeSignClient.new(release: release, assets: [asset(1, "pkg-a", new)],
+                                  tool_release: tool_release, tool_assets: tool_assets,
+                                  older_tool_releases: older)
+      executor = FakeSignExecutor.new
+      signer = TebakoRelease::Signer.new(client: client, executor: executor, env: enabled_env)
+      allow(signer).to receive(:sleep)
+      [signer, client, executor]
+    end
+
+    # The release tags the pass downloaded a tebako-pkg FROM — the pass
+    # also downloads served bytes with --pattern, and those are not the tool.
+    def tool_download_tags(executor)
+      tool_calls = executor.calls.select do |argv, _|
+        flag_indexes = argv.each_index.select { |index| argv[index] == "--pattern" }
+        flag_indexes.any? { |index| argv[index + 1].start_with?("tebako-pkg-") }
+      end
+      tool_calls.map { |argv, _| argv[3] }.uniq
+    end
+
+    it "takes the previous release while the newest is still publishing its assets" do
+      # tebako-runtime-ruby's v0.17.23 lost every macOS sign leg to this window.
+      signer, client, executor = sign_with(tool_release: half_published, tool_assets: [],
+                                           older: [{ release: complete, assets: tool_assets }])
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(tool_download_tags(executor)).to eq(["v2.8.100"])
+      expect(client.uploads.map { |u| u[:name] }).to include("pkg-a.asc")
+    end
+
+    it "does not walk past a newest release that carries the tool" do
+      signer, client, executor = sign_with(tool_release: complete, tool_assets: tool_assets,
+                                           older: [{ release: half_published, assets: tool_assets }])
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(tool_download_tags(executor)).to eq(["v2.8.100"])
+      # the common path costs what it always did — no release walk
+      expect(client.attempts[:releases]).to eq(0)
+    end
+
+    it "needs the tool's .sha256 sidecar, and fails named when no recent release can serve it" do
+      sidecar_less = [tool_assets.first] # the tool without its .sha256
+      signer, = sign_with(tool_release: half_published, tool_assets: [],
+                          older: [{ release: complete, assets: sidecar_less }])
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError, /#{Regexp.escape(named_miss)}/)
+    end
+
+    it "never takes a draft" do
+      signer, _client, executor = sign_with(tool_release: half_published, tool_assets: [],
+                                            older: [{ release: draft, assets: tool_assets },
+                                                    { release: complete, assets: tool_assets }])
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(tool_download_tags(executor)).to eq(["v2.8.100"])
+    end
   end
 
   describe "the pqc arm (the dual-signature transition)" do
@@ -690,6 +775,9 @@ RSpec.describe TebakoRelease::Signer do
     # (tebako-release#3: the per-name convergence records ARE the coverage
     # proof).
     expect(client.attempts[:release_assets]).to eq(2)
+    # …and no release walk on the common path (the newest tool release
+    # carries the tool): the walk lists older releases only on a miss.
+    expect(client.attempts[:releases]).to eq(0)
     # The convergence polls ride the single-asset endpoint, one per cycle.
     expect(client.attempts[:release_asset]).to eq(2)
     # Two signed targets, eight requests in total — the catalog fleet's
