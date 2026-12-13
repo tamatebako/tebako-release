@@ -5,5 +5,5 @@
 # This file is a part of tamatebako
 
 module TebakoRelease
-  VERSION = "0.5.6"
+  VERSION = "0.5.7"
 end
