@@ -1013,15 +1013,20 @@ RSpec.describe TebakoRelease::Uploader do
       expect(store.deletes).to be_empty
     end
 
-    # The same 422 with DIFFERENT landed bytes is a partial (a timed-out
-    # POST that landed incomplete) or a stale asset blocking the name:
-    # delete it and land the retry — blind re-POSTs can never win (the
-    # v0.16.3 publish exhausted its budget exactly here).
-    it "deletes a 422's mismatched asset and lands the retry" do
+    # The same 422 with DIFFERENT landed bytes is a partial from this run's
+    # own timed-out POST (the asset was not in the start snapshot): delete
+    # it and land the retry — blind re-POSTs can never win (the v0.16.3
+    # publish exhausted its budget exactly here). A pre-existing payload
+    # asset with different bytes is refused by name instead (see the
+    # write-once invariant examples).
+    it "deletes a 422's mismatched own-run partial asset and lands the retry" do
       exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+      fake_manager.all_assets(release) # start snapshot: the name did not exist yet
       url = "https://download.test/#{exe.basename}"
-      store.assets << FakeAsset.new(7, exe.basename.to_s, url)
-      store.set_content(url, "stale bytes")
+      asset = FakeAsset.new(7, exe.basename.to_s, url)
+      asset.digest = "sha256:#{Digest::SHA256.hexdigest("partial bytes")}"
+      store.assets << asset
+      store.set_content(url, "partial bytes")
 
       fake_manager.perform_upload(release, exe, exe.basename.to_s)
 
@@ -1112,14 +1117,11 @@ RSpec.describe TebakoRelease::Uploader do
     # is trivially green, so the operative half is the grace), and the
     # retry lands instead of burning the per-asset budget on blind POSTs.
     it "re-cycles the deletion wait once more when a 422 outlives the listing absence" do
-      # The recovery replace's trigger: the listed digest disagrees with
-      # the local bytes and no previous entry covers the name.
+      # The recovery replace's trigger: an uncommitted "starter" stub holds
+      # the name but serves no bytes (a pre-existing payload with bytes is
+      # refused by the write-once guard instead).
       exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
-      asset = FakeAsset.new(7, exe.basename.to_s, "https://download.test/#{exe.basename}")
-      asset.digest = "sha256:#{"1" * 64}"
-      store.assets << asset
-      allow(fake_manager).to receive(:current_shas)
-        .and_return(exe.basename.to_s => Digest::SHA256.hexdigest(exe.read))
+      store.assets << FakeAsset.new(7, exe.basename.to_s, "https://download.test/#{exe.basename}", nil, "starter")
       store.fail_next(:upload, Octokit::UnprocessableEntity.new) # the name is still blocked though unlisted
 
       fake_manager.upload_package(release, exe)
@@ -1605,11 +1607,14 @@ RSpec.describe TebakoRelease::Uploader do
     # propagates. The per-asset cap ends the effort inside the budget
     # instead of grinding the whole escalating delay series (the
     # incident's ~20 minutes per asset per invocation).
-    it "bounds a fully-wedged asset by the per-asset wall-clock cap" do
+    it "bounds a fully-wedged own-run conflict by the per-asset wall-clock cap" do
       exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+      fake_manager.all_assets(release) # start snapshot: the name did not exist yet
       url = "https://download.test/#{exe.basename}"
       store.delete_propagation = 999
-      store.assets << FakeAsset.new(7, exe.basename.to_s, url)
+      asset = FakeAsset.new(7, exe.basename.to_s, url)
+      asset.digest = "sha256:#{Digest::SHA256.hexdigest("previous bytes")}"
+      store.assets << asset
       store.set_content(url, "previous bytes")
       clock = 0.0
       allow(fake_manager).to receive(:monotonic_now) { clock += 120.0 }
@@ -1681,6 +1686,88 @@ RSpec.describe TebakoRelease::Uploader do
   # skip keeps an unchanged asset from re-uploading (same name + same
   # sha256), and the byte-immutable keep's byte-truth revert now speaks
   # through effective_entry.
+  describe "payload write-once invariant (2026-12 422 replace wedge)" do
+    let(:store) { FakeAssetStore.new }
+    let(:release) { FakeRelease.new(store) }
+    let(:fake_manager) { described_class.new(client: FakeClient.new(store)) }
+
+    before { allow(fake_manager).to receive(:sleep) }
+
+    def digest_of(path)
+      Digest::SHA256.file(path).hexdigest
+    end
+
+    it "raises PayloadWriteOnceConflict for a pre-existing payload asset with different bytes and never deletes it" do
+      exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+      listed = "1" * 64
+      store.assets << FakeAsset.new(7, exe.basename.to_s)
+                               .tap { |asset| asset.digest = "sha256:#{listed}" }
+      local = digest_of(exe)
+      fake_manager.build_manifest_entries([exe])
+
+      expect { fake_manager.upload_package(release, exe) }
+        .to raise_error(
+          TebakoRelease::Uploader::PayloadWriteOnceConflict,
+          /#{Regexp.escape(exe.basename.to_s)}.*listed sha256 #{listed}.*local sha256 #{local}.*force_rebuild/m
+        )
+      expect(store.deletes).to be_empty
+      expect(store.uploads).to be_empty
+      expect(store.attempts[:upload]).to eq(0)
+    end
+
+    it "refuses perform_upload for a pre-existing differing payload before any POST or delete" do
+      exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+      store.assets << FakeAsset.new(7, exe.basename.to_s)
+                               .tap { |asset| asset.digest = "sha256:#{"1" * 64}" }
+
+      expect { fake_manager.perform_upload(release, exe, exe.basename.to_s) }
+        .to raise_error(TebakoRelease::Uploader::PayloadWriteOnceConflict, /force_rebuild/)
+      expect(store.deletes).to be_empty
+      expect(store.uploads).to be_empty
+      expect(store.attempts[:upload]).to eq(0)
+    end
+
+    it "skips a same-content existing payload asset without upload or delete" do
+      exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+      store.assets << FakeAsset.new(7, exe.basename.to_s)
+                               .tap { |asset| asset.digest = "sha256:#{digest_of(exe)}" }
+      fake_manager.build_manifest_entries([exe])
+
+      expect(fake_manager.upload_package(release, exe)).to eq(exe.basename.to_s)
+      expect(store.uploads).to be_empty
+      expect(store.deletes).to be_empty
+      expect(store.attempts[:upload]).to eq(0)
+    end
+
+    it "still deletes and re-uploads a conflict created by this run's own timed-out partial upload" do
+      exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
+      fake_manager.all_assets(release) # start snapshot: the name did not exist yet
+      url = "https://download.test/#{exe.basename}"
+      partial = FakeAsset.new(7, exe.basename.to_s, url)
+      partial.digest = "sha256:#{Digest::SHA256.hexdigest("partial bytes")}"
+      store.assets << partial
+      store.set_content(url, "partial bytes")
+
+      fake_manager.perform_upload(release, exe, exe.basename.to_s)
+
+      expect(store.deletes).to eq([7])
+      expect(store.uploads).to eq([exe.basename.to_s])
+      expect(store.attempts[:upload]).to eq(2)
+    end
+
+    it "still replaces a pre-existing metadata asset whose bytes drifted" do
+      content = "#{"1" * 64}  pkg-a\n"
+      store.assets << FakeAsset.new(7, "pkg-a.sha256", "https://download.test/pkg-a.sha256")
+                               .tap { |asset| asset.digest = "sha256:#{"2" * 64}" }
+
+      fake_manager.ensure_metadata_asset(release, "pkg-a.sha256", content)
+
+      expect(store.deletes).to eq([7])
+      expect(store.uploads).to eq(["pkg-a.sha256"])
+      expect(store.content_for("https://download.test/pkg-a.sha256")).to eq(content)
+    end
+  end
+
   describe "per-package metadata and idempotent skip" do
     let(:store) { FakeAssetStore.new }
     let(:release) { FakeRelease.new(store) }
@@ -1863,15 +1950,15 @@ RSpec.describe TebakoRelease::Uploader do
       expect(store.uploads).to eq([exe.basename.to_s])
     end
 
-    it "re-uploads a listed asset with no previous manifest entry when the listing digest differs" do
+    it "refuses to delete-replace a listed payload asset with no previous manifest entry when the digest differs" do
       exe = package("tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64")
       store.assets << FakeAsset.new(7, exe.basename.to_s).tap { |a| a.digest = "sha256:#{"0" * 64}" }
       fake_manager.build_manifest_entries([exe])
 
-      fake_manager.upload_package(release, exe)
-
-      expect(store.deletes).to eq([7])
-      expect(store.uploads).to eq([exe.basename.to_s])
+      expect { fake_manager.upload_package(release, exe) }
+        .to raise_error(TebakoRelease::Uploader::PayloadWriteOnceConflict, /already published/)
+      expect(store.deletes).to be_empty
+      expect(store.uploads).to be_empty
     end
 
     it "keeps a listed asset with no previous manifest entry when the listing digest matches" do

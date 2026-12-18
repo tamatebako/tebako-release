@@ -56,6 +56,16 @@ module TebakoRelease
     # propagation deadline — the name stays 422-blocked server-side.
     class DeletionPropagationTimeout < StandardError; end
 
+    # Named error (write-once invariant, the 2026-12 422 delete-propagation
+    # wedge class): a payload asset name already exists on the release
+    # (listed before this run's own upload attempts) with bytes that differ
+    # from the local file. Deleting and re-uploading a pre-existing payload
+    # can wedge the name server-side and destroys already-published bytes;
+    # the operator must publish a new version/tag or use the publish
+    # workflow's force_rebuild path (which recreates the release object
+    # under the tag).
+    class PayloadWriteOnceConflict < StandardError; end
+
     # The era-2 release card (spec 18 C2): every runtime package carries a
     # builder-emitted `<package>.contract.yaml` sidecar (contract_era,
     # image_layout, mount_root, built_from) that manifest_entry folds into
@@ -337,7 +347,7 @@ module TebakoRelease
 
       remove_existing_asset(release, filename) if find_asset(release, filename)
       begin
-        perform_upload(release, file, filename, delays: [5, 10, 20])
+        perform_upload(release, file, filename, delays: [5, 10, 20], metadata: true)
       rescue Octokit::UnprocessableEntity
         # the name is still taken server-side; the next cycle re-reads
       end
@@ -842,8 +852,16 @@ module TebakoRelease
     # minutes against the 600 s request timeout) is never cut off.
     PER_ASSET_UPLOAD_BUDGET = 300
 
-    def perform_upload(release, package, filename, delays: UPLOAD_RETRY_DELAYS.dup, # rubocop:disable Metrics/MethodLength
-                       budget: PER_ASSET_UPLOAD_BUDGET)
+    # The write-once invariant (2026-12 422 replace wedge): a payload asset
+    # listed before this run's own upload attempts is NEVER delete-replaced
+    # when its bytes differ — perform_upload raises PayloadWriteOnceConflict
+    # before attempting the POST. The recovery delete stays for conflicts
+    # created by this run's own interrupted POST (the asset is absent from
+    # the start snapshot), and the metadata lane (metadata: true) keeps its
+    # derivable replace behavior.
+    def perform_upload(release, package, filename, delays: UPLOAD_RETRY_DELAYS.dup, # rubocop:disable Metrics/AbcSize, Metrics/MethodLength, Metrics/ParameterLists
+                       budget: PER_ASSET_UPLOAD_BUDGET, metadata: false)
+      verify_payload_write_once!(release, package, filename) unless metadata
       deadline = monotonic_now + budget
       loop do
         puts "Uploading #{filename}"
@@ -860,13 +878,16 @@ module TebakoRelease
           # the STALE asset is still listed.
           return if landed_duplicate?(release, filename, package, e)
 
-          # A 422 whose landed bytes DISAGREE with ours is a partial (a
-          # timed-out POST that landed incomplete) or a stale same-name
-          # asset: retrying the POST blindly can never win — delete the
-          # conflict so the retry lands (the v0.16.3 publish exhausted its
-          # budget exactly here). The delete's listing-propagation lag rides
-          # the retry budget below.
-          delete_conflicting_asset(release, filename) if e.is_a?(Octokit::UnprocessableEntity)
+          # A 422 whose landed bytes DISAGREE with ours is a partial from
+          # this run's own timed-out POST (the asset was not in the start
+          # snapshot) or a metadata-lane replace: retrying the POST blindly
+          # can never win — delete the conflict so the retry lands (the
+          # v0.16.3 publish exhausted its budget exactly here). A
+          # pre-existing PAYLOAD asset never reaches the delete: the
+          # write-once guard refuses it by name.
+          if e.is_a?(Octokit::UnprocessableEntity)
+            delete_conflicting_asset(release, filename, package: package, metadata: metadata)
+          end
 
           delay = delays.shift
           raise if delay.nil?
@@ -882,28 +903,121 @@ module TebakoRelease
       end
     end
 
-    # Remove the same-name asset whose content disagrees with ours (a
-    # partial upload or a stale build). No listed asset means our own delete
-    # already left the listing — yet the POST 422'd already_exists: the name
-    # stays blocked on the upload validator's lagging replica past the
-    # listing's truth (the 0.16.8 wedge — the name freed ~15 s after the
+    # Remove the same-name asset whose content disagrees with ours: this
+    # run's own interrupted partial upload (absent from the start snapshot)
+    # or a metadata-lane stale asset. A pre-existing payload asset is never
+    # deleted — guard_payload_write_once! raises when the bytes differ and
+    # leaves an unprovable digest alone. No listed asset means our own
+    # delete already left the listing — yet the POST 422'd already_exists:
+    # the name stays blocked on the upload validator's lagging replica past
+    # the listing's truth (the 0.16.8 wedge — the name freed ~15 s after the
     # absence showed). Re-run the delete+poll cycle once more: the delete is
     # a no-op and the poll is trivially green, so the operative half is the
     # post-absence grace — then the retry's POST lands.
-    def delete_conflicting_asset(release, filename)
-      asset = find_asset(release, filename)
+    def delete_conflicting_asset(release, filename, package: nil, metadata: false)
+      asset = conflict_asset(release, filename, metadata)
       if asset.nil?
         name_release_grace(filename)
         return
       end
 
-      puts "#{filename}: the landed asset's content disagrees — deleting the partial/stale asset before the retry"
+      guard_payload_write_once!(release, filename, package) if !metadata && pre_existing_asset?(filename)
+
+      puts "#{filename}: the landed asset's content disagrees — " \
+           "deleting the own-run partial/stale asset before the retry"
+      delete_asset_and_wait(release, filename, asset)
+    end
+
+    # Resolve the conflicting asset; a 422 for a name the memo does not list
+    # can mean this run's own interrupted POST landed server-side after the
+    # start snapshot — re-list once to see it (the snapshot is never
+    # overwritten, so it stays classified as this run's own conflict).
+    def conflict_asset(release, filename, metadata)
+      asset = find_asset(release, filename)
+      return asset unless asset.nil? && !metadata && initial_asset_snapshot[filename].nil?
+
+      refresh_assets(release)
+      find_asset(release, filename)
+    end
+
+    def delete_asset_and_wait(release, filename, asset)
       with_transient_retries("delete #{filename}") { @client.delete_release_asset(asset.id) }
       drop_asset_from_memo(asset.id) # the deleted asset leaves the listing
       # The name stays 422-blocked until the delete propagates — poll for
       # the absence so the retry's POST actually lands (the v0.16.3 gnu
       # publish looped blind POSTs into the held name).
       wait_for_absence_best_effort(release, filename, asset)
+    end
+
+    # A pre-existing payload asset (in the start snapshot, and not an
+    # uncommitted "starter" stub) is never deleted: verify_payload_write_once!
+    # raises when its bytes differ, and an unreadable/unprovable digest
+    # leaves it alone (fail conservative — let the retry budget end the
+    # attempt rather than risk the write-once name).
+    def guard_payload_write_once!(release, filename, package)
+      verify_payload_write_once!(release, package, filename)
+      puts "::warning::#{filename} is a pre-existing payload asset — refusing to delete it"
+      nil
+    end
+
+    def pre_existing_asset?(filename)
+      snapshot = initial_asset_snapshot[filename]
+      !snapshot.nil? && snapshot[:state] != "starter"
+    end
+
+    # The start-of-run snapshot: every asset the release listed before this
+    # run's own upload attempts, with its listing digest and commit state.
+    # Captured once, on the first listing fetch (all_assets is memoized,
+    # and our own mutations update the memo in place — never the snapshot).
+    # An asset absent from this snapshot is this run's own creation (a
+    # timed-out POST that landed) and remains recoverable.
+    def initial_asset_snapshot
+      @initial_asset_snapshot || {}
+    end
+
+    def capture_initial_assets(assets)
+      return unless @initial_asset_snapshot.nil?
+
+      @initial_asset_snapshot = assets.to_h do |asset|
+        [asset.name, { id: asset.id, digest: asset_digest(asset),
+                       state: asset.respond_to?(:state) ? asset.state : nil }]
+      end
+    end
+
+    def verify_payload_write_once!(release, package, filename)
+      return if package.nil?
+
+      all_assets(release)
+      snapshot = initial_asset_snapshot[filename]
+      return if snapshot.nil? || snapshot[:state] == "starter"
+
+      local = Digest::SHA256.file(package).hexdigest
+      listed = snapshot[:digest] || resolve_pre_existing_digest(release, filename)
+      return if listed.nil? || listed == local
+
+      raise_payload_write_once_conflict!(filename, listed, local)
+    end
+
+    def resolve_pre_existing_digest(release, filename)
+      digest = listed_digest(release, filename)
+      return digest if digest
+
+      asset = find_asset(release, filename)
+      return nil unless asset&.browser_download_url
+
+      content = with_transient_retries("download #{filename}") { @client.get(asset.browser_download_url) }.to_s
+      content.empty? ? nil : Digest::SHA256.hexdigest(content)
+    rescue StandardError
+      nil
+    end
+
+    def raise_payload_write_once_conflict!(filename, listed, local)
+      raise PayloadWriteOnceConflict,
+            "#{filename} is already published on release #{@tag} with different bytes " \
+            "(listed sha256 #{listed || "unknown"}, local sha256 #{local}) — payload assets are " \
+            "write-once per name; refusing to delete-replace a pre-existing payload asset. " \
+            "Use a new version/tag, or the publish workflow's force_rebuild path " \
+            "(which recreates the release object under the tag)."
     end
 
     # Did an earlier attempt's POST land despite the error? Accepts (loudly)
@@ -940,6 +1054,10 @@ module TebakoRelease
     # when the listing carries no digest (a pre-digest API or a fake).
     def listed_digest(release, filename)
       asset = find_asset(release, filename)
+      asset && asset_digest(asset)
+    end
+
+    def asset_digest(asset)
       digest = asset.respond_to?(:digest) ? asset.digest : nil
       digest&.start_with?("sha256:") ? digest.delete_prefix("sha256:") : nil
     end
@@ -1735,8 +1853,18 @@ module TebakoRelease
           page = with_transient_retries("asset listing page") { nxt.get }
           assets += page.data
         end
+        capture_initial_assets(assets)
         assets
       end
+    end
+
+    # A 422 for a name the memo does not list can mean this run's own
+    # interrupted POST landed server-side after the start snapshot. Re-list
+    # once to see it — the start snapshot is never overwritten, so the
+    # arrived asset is correctly classified as this run's own conflict.
+    def refresh_assets(release)
+      @all_assets = nil
+      all_assets(release)
     end
 
     # In-place memo updates for our own mutations. A nil memo stays nil:
@@ -1775,7 +1903,7 @@ module TebakoRelease
              "the settled asset is never re-attempted; the refresh lands on a republish onto a recreated release object"
         return nil
       end
-      return filename if skip_existing_asset?(release, filename)
+      return filename if skip_existing_asset?(release, filename, package: package)
 
       perform_upload(release, package, filename)
       filename
@@ -2049,13 +2177,14 @@ module TebakoRelease
     # per-asset here. Presence in the listing alone still proves
     # nothing (the v0.16.3 publish kept a never-committed "starter" stub
     # as "unchanged"): uncommitted stubs force the replace first, and a
-    # digest-mismatched asset the previous manifest does not cover takes
-    # the recovery replace (there is nothing truthful to keep).
-    def skip_existing_asset?(release, filename)
+    # digest-mismatched payload the previous manifest does not cover is
+    # refused by name (PayloadWriteOnceConflict — write-once, never a
+    # delete-replace).
+    def skip_existing_asset?(release, filename, package: nil)
       return false unless find_asset(release, filename)
       return false if uncommitted_asset?(release, filename)
       return true if keep_published_asset?(release, filename)
-      return false if digest_mismatch_without_previous_entry?(release, filename)
+      return false if digest_mismatch_without_previous_entry?(release, filename, package: package)
 
       puts "Skipping upload of existing asset #{filename} (unchanged)"
       true
@@ -2077,19 +2206,18 @@ module TebakoRelease
     # an unreadable manifest, or a .tfs/.dll facet the manifest keys under
     # its package) is verified against the listing's server-computed
     # digest instead of trusted on presence; a digest-less listing keeps
-    # (conservative, as before). Runs behind the byte-immutable keep: a
-    # differing asset WITH previous coverage never reaches this replace.
-    def digest_mismatch_without_previous_entry?(release, filename)
+    # (conservative, as before). A differing listed digest is a pre-existing
+    # payload conflict — raised by name (PayloadWriteOnceConflict), never
+    # delete-replaced. Runs behind the byte-immutable keep: a differing
+    # asset WITH previous coverage never reaches this check.
+    def digest_mismatch_without_previous_entry?(release, filename, package: nil)
       return false unless previous_entry_for(filename).nil?
 
       digest = listed_digest(release, filename)
-      current = current_shas[filename]
+      current = current_shas[filename] || (package && Digest::SHA256.file(package).hexdigest)
       return false unless digest && current && digest != current
 
-      puts "Re-uploading #{filename}: no previous manifest entry and the listed digest " \
-           "differs (#{digest[0, 12]}… → #{current[0, 12]}…)"
-      remove_existing_asset(release, filename)
-      true
+      raise_payload_write_once_conflict!(filename, digest, current)
     end
 
     # Byte-immutability keep (owner-locked): the release already carries an
@@ -2101,7 +2229,7 @@ module TebakoRelease
     # entry (byte-truthful for the published bytes) and no later
     # per-platform invocation re-attempts the replace. A name the previous
     # manifest does not cover has nothing truthful to keep — the digest
-    # recovery gate above handles it; same bytes (or an unreadable
+    # conflict gate above refuses it by name; same bytes (or an unreadable
     # manifest) fail conservative, as before.
     def keep_published_asset?(release, filename)
       previous = previous_entry_covering(filename)
