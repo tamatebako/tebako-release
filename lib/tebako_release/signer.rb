@@ -188,7 +188,12 @@ module TebakoRelease
     # IS the stem or starts with "<stem>." (stems end in the platform id, so
     # one package's stem can never swallow another package's names).
     def signature_targets(asset_names)
-      names = asset_names.reject { |name| name.end_with?(".asc") }
+      # The listing is paginated while other legs publish: a page shift
+      # can repeat one asset across pages. A duplicated target would be
+      # signed twice and the second signature (a fresh OpenPGP creation
+      # time) would try to replace the first .asc — the delete/upload
+      # 422 wedge. One name, one signing pass.
+      names = asset_names.reject { |name| name.end_with?(".asc") }.uniq
       stems = sign_only_stems
       return names.sort if stems.empty?
 
