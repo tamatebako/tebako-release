@@ -311,6 +311,20 @@ RSpec.describe TebakoRelease::Signer do
     )
   end
 
+  # Pagination-shift duplicate: the listing is fetched while concurrent
+  # legs upload; one asset can appear on two pages. The pass must sign it
+  # once — a second signature (fresh creation time) would try to replace
+  # the first .asc and hit the delete/upload 422 wedge.
+  it "signs a target repeated by a paginated listing once" do
+    signer, client, executor = signer_for([])
+    stem = "tebako-runtime-9.9.9-3.3.12-linux-gnu-x86_64"
+    expect(signer.signature_targets([stem, stem, "#{stem}.tfs", "#{stem}.tfs"])).to eq(
+      [stem, "#{stem}.tfs"]
+    )
+    expect(executor.sign_calls).to eq([])
+    expect(client.uploads).to eq([])
+  end
+
   it "scopes the targets to SIGN_ONLY_STEMS (the in-leg case), comma- or space-separated" do
     stem = "tebako-runtime-9.9.9-3.3.12-linux-gnu-x86_64"
     other = "tebako-runtime-9.9.9-4.0.6-macos-arm64"
