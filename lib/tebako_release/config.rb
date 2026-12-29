@@ -14,16 +14,17 @@ module TebakoRelease
   class Config
     DEFAULT_TOOL_REPO = "tamatebako/tebako"
 
-    attr_reader :repo, :language, :title_prefix, :contract_yml, :adapter, :tool_repo
+    attr_reader :repo, :language, :title_prefix, :contract_yml, :adapter, :tool_repo, :oci_repo
 
     def initialize(repo:, language: nil, title_prefix: nil, contract_yml: "contract.yml", # rubocop:disable Metrics/ParameterLists
-                   adapter: Adapter.new, tool_repo: DEFAULT_TOOL_REPO)
+                   adapter: Adapter.new, tool_repo: DEFAULT_TOOL_REPO, oci_repo: nil)
       @repo = repo
       @language = language
       @title_prefix = title_prefix || "Tebako runtime packages"
       @contract_yml = contract_yml
       @adapter = adapter
       @tool_repo = tool_repo
+      @oci_repo = oci_repo
     end
 
     # The minimal env-only declaration: the sign path's one repo value.

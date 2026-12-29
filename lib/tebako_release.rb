@@ -14,6 +14,14 @@ require_relative "tebako_release/blksum"
 require_relative "tebako_release/convergence"
 require_relative "tebako_release/uploader"
 require_relative "tebako_release/signer"
+require_relative "tebako_release/oci/errors"
+require_relative "tebako_release/oci/reference"
+require_relative "tebako_release/oci/model"
+require_relative "tebako_release/oci/challenge"
+require_relative "tebako_release/oci/docker_config"
+require_relative "tebako_release/oci/transport"
+require_relative "tebako_release/oci/client"
+require_relative "tebako_release/oci/publisher"
 
 # The tebako factories' release machinery — the single owner of the
 # per-leg publish uploader and the no-fold OpenPGP release signer every

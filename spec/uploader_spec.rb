@@ -3064,4 +3064,110 @@ RSpec.describe TebakoRelease::Uploader do
       expect(store.attempts[:upload]).to eq(0)
     end
   end
+
+  # Spec 38 §7: the runtime publish lane's second sink — after the
+  # GitHub upload and completeness gate succeed, the leg pushes its
+  # runtime bundle artifact (shard JSON verbatim annotation) when
+  # OCI_REPO (env or config) is configured.
+  describe "OCI runtime-bundle publishing (spec 38 §7)" do
+    let(:store) { FakeAssetStore.new }
+    let(:client) { FakeClient.new(store) }
+    let(:oci_transport) { ScriptedTransport.new }
+    let(:oci_config) do
+      TebakoRelease::Config.new(repo: "tamatebako/tebako-runtime-ruby", language: "ruby",
+                                title_prefix: "Tebako runtime packages",
+                                contract_yml: File.join(REPO_ROOT, "spec", "fixtures", "contract.yml"),
+                                adapter: BundleSpecAdapter.new,
+                                oci_repo: "tfs+oci://registry.example/tamatebako/tebako-runtime-ruby")
+    end
+
+    def oci_publisher_for(config)
+      injected = TebakoRelease::Oci::Client.new(transport: oci_transport,
+                                                credentials: StubCredentials.new)
+      TebakoRelease::Oci::Publisher.new(config: config, env: { "DOCKER_CONFIG" => "/nonexistent" },
+                                        client: injected)
+    end
+
+    def stage_bundle_packages
+      dir = @dir.join("runtime-packages")
+      dir.mkdir
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      exe = dir.join(stem)
+      exe.write("executable-bytes-#{SPEC_VERSION}")
+      write_contract_sidecar(exe)
+      dir.join("#{stem}.tfs").write("image-bytes-#{SPEC_VERSION}")
+      stem
+    end
+
+    def script_fresh_oci_push(tag)
+      oci_transport.expect(:get, "/manifests/#{tag}", status: 404)
+      oci_transport.expect(:post, "blobs/uploads/?mount=", status: 201)
+      oci_transport.expect(:post, "blobs/uploads/?mount=", status: 201)
+      oci_transport.expect(:put, "/manifests/#{tag}", status: 201)
+    end
+
+    it "pushes the bundle, its shard verbatim annotation and identity annotations after the upload" do
+      stem = nil
+      with_packages do
+        stem = stage_bundle_packages
+        script_fresh_oci_push(stem)
+        manager = described_class.new(client: client, config: oci_config,
+                                      oci_publisher: oci_publisher_for(oci_config))
+        manager.process_release
+
+        manifest = JSON.parse(oci_transport.requests.last[:body])
+        shard_content = store.content_for("https://download.test/#{stem}.manifest.json")
+        bundle_bytes = store.content_for("https://download.test/#{stem}.tar.gz")
+
+        expect(manifest["artifactType"]).to eq("application/vnd.tebako.runtime-bundle.v1")
+        expect(manifest["layers"][0]["digest"]).to eq("sha256:#{Digest::SHA256.hexdigest(bundle_bytes)}")
+        expect(manifest["annotations"]["org.opencontainers.image.title"]).to eq("#{stem}.tar.gz")
+        expect(manifest["annotations"]["org.tebako.runtime.shard"]).to eq(shard_content)
+        expect(manifest["annotations"]["org.tebako.name"]).to eq("tebako-runtime-ruby")
+        expect(manifest["annotations"]["org.tebako.version"]).to eq(SPEC_VERSION)
+        expect(manifest["annotations"]["org.tebako.kind"]).to eq("runtime")
+        expect(manifest["annotations"]["org.tebako.triplet"]).to eq("aarch64-macos")
+        expect(oci_transport.pending?).to be(false)
+      end
+      expect(stem).not_to be_nil
+    end
+
+    it "is byte-for-byte today's publish when OCI is not configured" do
+      with_packages do
+        stage_bundle_packages
+        quiet_config = TebakoRelease::Config.new(
+          repo: "tamatebako/tebako-runtime-ruby", language: "ruby",
+          contract_yml: File.join(REPO_ROOT, "spec", "fixtures", "contract.yml"),
+          adapter: BundleSpecAdapter.new
+        )
+        quiet = TebakoRelease::Oci::Publisher.new(config: quiet_config,
+                                                  env: { "DOCKER_CONFIG" => "/nonexistent" })
+        manager = described_class.new(client: client, config: quiet_config, oci_publisher: quiet)
+        expect(quiet.enabled?).to be(false)
+        expect { manager.process_release }.not_to raise_error
+        expect(oci_transport.requests).to be_empty
+      end
+    end
+
+    it "fails closed before any upload when OCI_REPO is set on a per-file-era adapter" do
+      with_packages do
+        dir = @dir.join("runtime-packages")
+        dir.mkdir
+        stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+        exe = dir.join(stem)
+        exe.write("exe")
+        write_contract_sidecar(exe)
+        dir.join("#{stem}.tfs").write("image")
+        per_file = TebakoRelease::Config.new(repo: "tamatebako/tebako-runtime-ruby", language: "ruby",
+                                             contract_yml: File.join(REPO_ROOT, "spec", "fixtures", "contract.yml"),
+                                             adapter: SpecAdapter.new,
+                                             oci_repo: "tfs+oci://registry.example/tamatebako/tebako-runtime-ruby")
+        manager = described_class.new(client: client, config: per_file,
+                                      oci_publisher: oci_publisher_for(per_file))
+        expect { manager.process_release }
+          .to raise_error(TebakoRelease::Error, /bundle-era publish shape/)
+        expect(store.uploads).to be_empty
+      end
+    end
+  end
 end

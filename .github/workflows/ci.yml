@@ -39,6 +39,17 @@ jobs:
           bundler-cache: true
       - run: bundle exec rubocop
 
+  oci-acceptance:
+    name: OCI TLS/internal-CA zot acceptance (spec 38)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - run: TEBAKO_OCI_ACCEPTANCE=1 bundle exec rspec spec/oci_zot_spec.rb --tag oci --format documentation
+
   gem-build:
     name: gem builds
     runs-on: ubuntu-latest

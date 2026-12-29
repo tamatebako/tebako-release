@@ -126,11 +126,12 @@ module TebakoRelease
     # raises at once.
     YOUNG_RELEASE_WORDINGS = ["no assets to download", "release not found"].freeze
 
-    def initialize(client: nil, executor: nil, env: ENV, config: nil)
+    def initialize(client: nil, executor: nil, env: ENV, config: nil, oci_publisher: nil)
       @env = env
       @config = config || TebakoRelease.config
       @client = client || Octokit::Client.new(access_token: @env.fetch("GITHUB_TOKEN"), auto_paginate: true)
       @executor = executor || ShellExecutor.new
+      @oci_publisher = oci_publisher
       # TEBAKO_RELEASE_TAG decouples the target tag from the version
       # (the line-shard republication; asset names stay version-branded).
       @tag = @env.fetch("TEBAKO_RELEASE_TAG") { "v#{@env.fetch("TEBAKO_VERSION")}" }
@@ -177,6 +178,7 @@ module TebakoRelease
           converged << name
         end
         assert_coverage!(targets, stale, converged)
+        push_oci_preexisting_signatures(work, targets, stale, assets)
       end
       :signed
     end
@@ -365,7 +367,7 @@ module TebakoRelease
     # verify against the freshly registered key, then converge the .asc onto
     # the release. The digest is the no-fold rule's provenance: the signed
     # bytes are provably the bytes the release serves.
-    def sign_one(work, key_file, tool, release, name, digest, existing_asc, # rubocop:disable Metrics/AbcSize, Metrics/ParameterLists, Metrics/MethodLength
+    def sign_one(work, key_file, tool, release, name, digest, existing_asc, # rubocop:disable Metrics/AbcSize, Metrics/ParameterLists, Metrics/MethodLength, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
                  pqc_key_file = nil, existing_pqc_asc = nil)
       local = Pathname.new(local_packages_dir).join(name)
       target = if local.exist? && Digest::SHA256.file(local).hexdigest == digest
@@ -379,10 +381,81 @@ module TebakoRelease
       @executor.run(tool, *sign_args, chdir: File.dirname(target.to_s))
       @executor.run(tool, "verify", name, chdir: File.dirname(target.to_s))
       dir = File.dirname(target.to_s)
-      converge_asc(release, Pathname.new(File.join(dir, "#{name}.asc")), existing_asc)
+      asc_file = Pathname.new(File.join(dir, "#{name}.asc"))
+      converge_asc(release, asc_file, existing_asc)
+      push_oci_asc(name, digest, asc_file, pqc: false) if oci_bundle_target?(name)
       # The arm the tool served — the probe promised it would.
-      converge_asc(release, Pathname.new(File.join(dir, "#{name}.pqc.asc")), existing_pqc_asc) if pqc_key_file
+      if pqc_key_file
+        pqc_file = Pathname.new(File.join(dir, "#{name}.pqc.asc"))
+        converge_asc(release, pqc_file, existing_pqc_asc)
+        push_oci_asc(name, digest, pqc_file, pqc: true) if oci_bundle_target?(name)
+      end
       puts "#{name}: signed and converged#{" (both arms)" if pqc_key_file}"
+    end
+
+    # The leg's signature artifacts that already stood on the release
+    # (not stale this run) still ride the OCI sink (spec 38 §7's
+    # signature sibling): the bundle targets only, read off the release.
+    def push_oci_preexisting_signatures(work, targets, stale, assets)
+      return unless oci_publisher.enabled?
+
+      by_name = assets.to_h { |asset| [asset.name, asset] }
+      targets.select { |name| oci_bundle_target?(name) && !stale.include?(name) }.each do |name|
+        digest = listed_sha(by_name.fetch(name))
+        fetch_oci_asc(work, name, digest, by_name["#{name}.asc"], pqc: false)
+        fetch_oci_asc(work, name, digest, by_name["#{name}.pqc.asc"], pqc: true)
+      end
+    end
+
+    def fetch_oci_asc(work, name, digest, asset, pqc:)
+      return if asset.nil?
+
+      dir = work.join("oci-asc")
+      target = download_served_bytes(dir, asset.name, listed_sha(asset))
+      push_oci_asc(name, digest, target, pqc: pqc)
+    end
+
+    # One signature sibling artifact to the OCI registry (spec 38 §3):
+    # keyed by the signed bundle's digest, its layer bytes the `.asc` /
+    # `.pqc.asc` document. Dormant unless OCI_REPO is configured.
+    def push_oci_asc(name, digest, asc_file_or_bytes, pqc:) # rubocop:disable Metrics/MethodLength
+      return unless oci_publisher.enabled?
+
+      bytes = asc_file_or_bytes.is_a?(Pathname) ? File.binread(asc_file_or_bytes) : asc_file_or_bytes
+      suffix = pqc ? ".pqc.asc" : ".asc"
+      outcome = oci_publisher.push_signature(
+        bundle_filename: name,
+        signed_blob_hex: digest,
+        asc_title: "#{name}#{suffix}",
+        asc_bytes: bytes,
+        keyid: oci_signing_keyid,
+        pqc: pqc
+      )
+      if outcome.skipped
+        puts "#{oci_publisher.repo}:#{outcome.tag} already names these bytes — the idempotent re-publish skip"
+      else
+        puts "Pushed OCI signature #{outcome.origin} (tag #{outcome.tag})"
+      end
+    end
+
+    def oci_bundle_target?(name)
+      name.end_with?(Bundler::BUNDLE_SUFFIX)
+    end
+
+    def oci_publisher
+      @oci_publisher ||= Oci::Publisher.new(config: @config, env: @env)
+    end
+
+    def oci_signing_keyid
+      @oci_signing_keyid ||= begin
+        keyid = @env.fetch("TEBAKO_RELEASE_SIGNING_KEYID", "").strip
+        unless keyid.match?(/\A[0-9a-f]{16}\z/)
+          raise SigningGateError,
+                "NAMED FAILURE: TEBAKO_RELEASE_SIGNING_KEYID must be the signer's 16-lowercase-hex PRIMARY " \
+                "keyid (spec 09 §9), got #{keyid.inspect}"
+        end
+        keyid
+      end
     end
 
     # A target's `suffix` sidecar is absent or older than the asset.

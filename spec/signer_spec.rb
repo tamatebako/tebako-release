@@ -829,6 +829,86 @@ RSpec.describe TebakoRelease::Signer do
     expect(samples).to all(be_within(20).of(50))
     expect(TebakoRelease::Signer.jittered(0)).to eq(0)
   end
+
+  # Spec 38 §7: the signature siblings on the OCI runtime-bundle lane —
+  # after the leg signs and converges the bundle's `.asc` (and the PQC
+  # arm's `.pqc.asc`), the same leg pushes them under their digest-derived
+  # sibling tags keyed by the signed bundle blob.
+  describe "OCI signature sibling publishing (spec 38 §7)" do
+    let(:oci_transport) { ScriptedTransport.new }
+    let(:bundle_name) { "tebako-runtime-#{version}-ruby-3.3.9-macos-arm64.tar.gz" }
+    let(:bundle_sha) { Digest::SHA256.hexdigest("BYTES-#{bundle_name}") }
+    let(:oci_config) do
+      TebakoRelease::Config.new(repo: "tamatebako/tebako-runtime-ruby", language: "ruby",
+                                contract_yml: File.join(REPO_ROOT, "spec", "fixtures", "contract.yml"),
+                                adapter: BundleSpecAdapter.new,
+                                oci_repo: "tfs+oci://registry.example/tamatebako/tebako-runtime-ruby")
+    end
+    let(:keyid) { "0123456789abcdef" }
+
+    def oci_publisher
+      injected = TebakoRelease::Oci::Client.new(transport: oci_transport, credentials: StubCredentials.new)
+      TebakoRelease::Oci::Publisher.new(config: oci_config, env: { "DOCKER_CONFIG" => "/nonexistent" },
+                                        client: injected)
+    end
+
+    def script_sig_push(tag)
+      oci_transport.expect(:get, "/manifests/#{tag}", status: 404)
+      oci_transport.expect(:post, "blobs/uploads/?mount=", status: 201)
+      oci_transport.expect(:post, "blobs/uploads/?mount=", status: 201)
+      oci_transport.expect(:put, "/manifests/#{tag}", status: 201)
+    end
+
+    def signer_with_oci(assets, env:, executor:)
+      client = FakeSignClient.new(release: release, assets: assets,
+                                  tool_release: tool_release, tool_assets: tool_assets)
+      TebakoRelease::Signer.new(client: client, executor: executor, env: env,
+                                config: oci_config, oci_publisher: oci_publisher)
+    end
+
+    it "pushes the classical and PQC signature siblings when it signs the bundle" do
+      assets = [asset(1, bundle_name, Time.utc(2026, 9, 1))]
+      env = enabled_env.merge("TEBAKO_PQC_RELEASE_SIGNING_KEY" => Base64.strict_encode64("PQC-KEY-BYTES"),
+                              "TEBAKO_RELEASE_SIGNING_KEYID" => keyid)
+      script_sig_push("sha256-#{bundle_sha}.asc")
+      script_sig_push("sha256-#{bundle_sha}.pqc.asc")
+
+      signer = signer_with_oci(assets, env: env, executor: FakeSignExecutor.new)
+      signer.sign_release
+
+      expect(oci_transport.pending?).to be(false)
+      classical_manifest = JSON.parse(oci_transport.requests[3][:body])
+      expect(oci_transport.requests[3][:url]).to end_with("/manifests/sha256-#{bundle_sha}.asc")
+      expect(classical_manifest["artifactType"]).to eq("application/vnd.tebako.signature.v1")
+      expect(classical_manifest["layers"][0]["digest"]).to eq("sha256:#{Digest::SHA256.hexdigest("ASC-#{bundle_name}")}")
+      expect(classical_manifest["annotations"]["org.opencontainers.image.title"]).to eq("#{bundle_name}.asc")
+      expect(classical_manifest["annotations"]["org.tebako.signature.subject"]).to eq("sha256:#{bundle_sha}")
+      expect(classical_manifest["annotations"]["org.tebako.signature.keyid"]).to eq(keyid)
+
+      pqc_manifest = JSON.parse(oci_transport.requests[7][:body])
+      expect(oci_transport.requests[7][:url]).to end_with("/manifests/sha256-#{bundle_sha}.pqc.asc")
+      expect(pqc_manifest["layers"][0]["digest"]).to eq("sha256:#{Digest::SHA256.hexdigest("PQC-#{bundle_name}")}")
+      expect(pqc_manifest["annotations"]["org.opencontainers.image.title"]).to eq("#{bundle_name}.pqc.asc")
+    end
+
+    it "pushes standing (non-stale) signature siblings on a resumed leg" do
+      t0 = Time.utc(2026, 9, 1)
+      assets = [asset(1, bundle_name, t0),
+                asset(2, "#{bundle_name}.asc", t0 + 60),
+                asset(3, "#{bundle_name}.pqc.asc", t0 + 60)]
+      env = enabled_env.merge("TEBAKO_RELEASE_SIGNING_KEYID" => keyid)
+      script_sig_push("sha256-#{bundle_sha}.asc")
+      script_sig_push("sha256-#{bundle_sha}.pqc.asc")
+
+      signer = signer_with_oci(assets, env: env, executor: FakeSignExecutor.new(pqc_served: false))
+      signer.sign_release
+
+      expect(oci_transport.pending?).to be(false)
+      classical_manifest = JSON.parse(oci_transport.requests[3][:body])
+      expect(classical_manifest["annotations"]["org.tebako.signature.subject"]).to eq("sha256:#{bundle_sha}")
+      expect(oci_transport.requests[7][:url]).to end_with("/manifests/sha256-#{bundle_sha}.pqc.asc")
+    end
+  end
 end
 
 # The real executor's transient class: 5xx and the intermediary 403 earn
