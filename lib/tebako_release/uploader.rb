@@ -81,7 +81,8 @@ module TebakoRelease
     # store's trust-anchor shape (spec 00 §8: "<sha256>  <filename>\n"),
     # and every package with a `<stem>.manifest.json` shard carrying
     # exactly its manifest entry (on signing-enabled lines also declaring
-    # each artifact's `signature` block — spec 09 §5). The leg that built
+    # each artifact's `signature` block — spec 09 §5 — and the additive
+    # `pqc_signature` arm when the line is PQC-armed, spec 09 §5b). The leg that built
     # a package uploads its own assets and metadata and nothing else — the
     # monolithic manifest.json / SHA256SUMS.txt are NEVER release assets
     # (they are consumer-side derivations from the shards + the asset
@@ -662,17 +663,20 @@ module TebakoRelease
     # signer's 16-lowercase-hex PRIMARY keyid (spec 09 §9) and the exact
     # `.asc` asset name within this release, declared by the factory and
     # flowed verbatim by consumers (never synthesized — the same SSOT rule
-    # as `filename`). A declaration the in-leg sign pass does not fulfill
-    # fails the leg (the signer asserts coverage), never ships.
+    # as `filename`). On a PQC-armed line (spec 09 §5b) the block gains
+    # the additive `pqc_signature: {keyid, asc}` declaring the
+    # `<name>.pqc.asc` arm. A declaration the in-leg sign pass does not
+    # fulfill fails the leg (the signer asserts coverage), never ships.
     def declare_signatures(entry)
       return unless signing_enabled?
 
       keyid = signing_keyid
-      declare_bundle_signature(entry, keyid) if entry[:bundle]
+      pqc_keyid = pqc_signature_keyid
+      declare_bundle_signature(entry, keyid, pqc_keyid) if entry[:bundle]
       # The SBOM documents are served standalone in BOTH eras (never
       # bundle members), so the every-served-name rule covers them even
       # on bundle-only lines.
-      declare_sbom_signatures(entry, keyid)
+      declare_sbom_signatures(entry, keyid, pqc_keyid)
       # Bundle-only lines serve no other payload asset — declaring the
       # members' .ascs there would be an invalid signing state (spec 09
       # §4). A co-published line (spec 36 §3, the shard's per_file_assets
@@ -680,26 +684,35 @@ module TebakoRelease
       # rule covers the exe/image/dll set again.
       return if entry[:bundle] && !entry[:per_file_assets]
 
-      entry[:signature] = { keyid: keyid, asc: "#{entry[:filename]}.asc" }
-      %i[image dll].each do |facet|
-        block = entry[facet]
-        block[:signature] = { keyid: keyid, asc: "#{block[:filename]}.asc" } if block
+      [entry, entry[:image], entry[:dll]].compact.each do |block|
+        declare_artifact_signature(block, keyid, pqc_keyid)
       end
+    end
+
+    # One served name's declarations (spec 09 §5/§5b): the classical
+    # `signature` block always, the additive `pqc_signature` block only on
+    # a PQC-armed line. `asc` names the release asset verbatim (SSOT).
+    def declare_artifact_signature(block, keyid, pqc_keyid)
+      filename = block[:filename]
+      block[:signature] = { keyid: keyid, asc: "#{filename}.asc" }
+      return if pqc_keyid.nil?
+
+      block[:pqc_signature] = { keyid: pqc_keyid, asc: "#{filename}.pqc.asc" }
     end
 
     # Bundle-era (spec 36 §3): the bundle's own signature declaration.
     # On bundle-only lines it is the ONLY payload signature — three
     # signatures per leg (bundle, its sidecar, the shard); co-published
     # lines add the per-file declarations on top (declare_signatures).
-    def declare_bundle_signature(entry, keyid)
-      entry[:bundle][:signature] = { keyid: keyid, asc: "#{entry[:bundle][:filename]}.asc" }
+    def declare_bundle_signature(entry, keyid, pqc_keyid)
+      declare_artifact_signature(entry[:bundle], keyid, pqc_keyid)
     end
 
     # The declared SBOM documents' signature declarations
     # (runtime-manifest MINOR 3): each signs as its own served name.
-    def declare_sbom_signatures(entry, keyid)
+    def declare_sbom_signatures(entry, keyid, pqc_keyid)
       (entry[:sbom] || {}).each_value do |block|
-        block[:signature] = { keyid: keyid, asc: "#{block[:filename]}.asc" }
+        declare_artifact_signature(block, keyid, pqc_keyid)
       end
     end
 
@@ -708,6 +721,13 @@ module TebakoRelease
     # blocks and the leg's sign pass produces the `.asc` assets.
     def signing_enabled?
       ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] == "true"
+    end
+
+    # The PQC arm is armed by the same gate the signer uses (spec 09 §5b):
+    # a non-empty TEBAKO_PQC_RELEASE_SIGNING_KEY. Unset, the shard declares
+    # no pqc_signature block and the wire form is the classical one.
+    def pqc_signing_armed?
+      !ENV.fetch("TEBAKO_PQC_RELEASE_SIGNING_KEY", "").strip.empty?
     end
 
     # The declared keyid: the signer's PRIMARY keyid, 16 lowercase hex —
@@ -719,6 +739,21 @@ module TebakoRelease
 
       raise "TEBAKO_RELEASE_SIGNING_KEYID must be the signer's 16-lowercase-hex PRIMARY keyid " \
             "(spec 09 §9), got #{keyid.inspect}"
+    end
+
+    # The pqc_signature.keyid: TEBAKO_PQC_RELEASE_SIGNING_KEYID when set
+    # (spec 09 §5b's dual-signature transition — the anchor's own primary),
+    # else the classical keyid (the same-primary rule for a dual-mode key —
+    # spec 09 §2/§5b). nil = the PQC arm is not armed.
+    def pqc_signature_keyid
+      return nil unless pqc_signing_armed?
+
+      override = ENV.fetch("TEBAKO_PQC_RELEASE_SIGNING_KEYID", "").strip
+      return signing_keyid if override.empty?
+      return override if override.match?(/\A[0-9a-f]{16}\z/)
+
+      raise "TEBAKO_PQC_RELEASE_SIGNING_KEYID must be the signer's 16-lowercase-hex PRIMARY keyid " \
+            "(spec 09 §9), got #{override.inspect}"
     end
 
     def current_shas
@@ -1495,10 +1530,11 @@ module TebakoRelease
       return unless signing_enabled?
 
       keyid = signing_keyid
-      entry[:signature] = { keyid: keyid, asc: "#{entry[:filename]}.asc" }
+      pqc_keyid = pqc_signature_keyid
+      declare_artifact_signature(entry, keyid, pqc_keyid)
       %i[image dll].each do |facet|
         block = entry[facet]
-        block[:signature] = { keyid: keyid, asc: "#{block[:filename]}.asc" } if block
+        declare_artifact_signature(block, keyid, pqc_keyid) if block
       end
     end
 
@@ -2376,7 +2412,10 @@ module TebakoRelease
       # (spec 09 §5/§9), and a leg that cannot declare must fail before
       # uploading, never ship an under-declared shard. Audits/backfills
       # declare nothing, so they never gate on it.
-      signing_keyid if signing_enabled? && !audit_only? && !backfill_only?
+      return unless signing_enabled? && !audit_only? && !backfill_only?
+
+      signing_keyid
+      pqc_signature_keyid
     end
 
     def validate_packages_directory

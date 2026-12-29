@@ -65,10 +65,10 @@ module TebakoRelease
   # names the SECOND key whose composite arm signs `<asset>.pqc.asc`
   # beside every `.asc`; the classical arm keeps the key every toolchain
   # reads. Unset, the pass is exactly what it was. The arm is probed
-  # before anything is signed: a tool that cannot serve it (a windows
-  # build today) signs classical-only and the pass says so once — the
-  # declared arm then reports as the capability-missing class on the
-  # verify side, never a silent skip.
+  # before anything is signed: armed, a tool that cannot serve it fails
+  # the pass by name — a shard on a PQC-armed line declares
+  # `pqc_signature`, and a declared arm without its `.pqc.asc` is an
+  # invalid signing state (spec 09 §5's per-arm rule).
   #
   # The ONE implementation every factory consumes — lifted from
   # tebako-runtime-ruby's scripts/sign_release.rb; the consuming repo is
@@ -149,7 +149,7 @@ module TebakoRelease
       end
 
       release = find_release
-      Dir.mktmpdir do |dir| # rubocop:disable Metrics/BlockLength
+      Dir.mktmpdir do |dir|
         work = Pathname.new(dir)
         tool = fetch_verified_tool(work)
         key_file = materialize_key(work)
@@ -157,10 +157,7 @@ module TebakoRelease
         assets = with_transient_retries("release assets") { @client.release_assets(release.url) }
         targets = signature_targets(assets.map(&:name))
         pqc_served = pqc_key_file && pqc_arm_served?(work, tool, key_file, pqc_key_file)
-        unless pqc_key_file.nil? || pqc_served
-          puts "#{@tag}: TEBAKO_PQC_RELEASE_SIGNING_KEY is set but this runner's tebako-pkg cannot serve " \
-               "the pqc arm — signing classical-only (the arm reports as the capability-missing class)"
-        end
+        assert_pqc_arm_served!(pqc_key_file, pqc_served)
         stale = stale_targets(targets, assets, pqc: pqc_served)
         puts "#{@tag}: #{targets.size} signature targets, #{stale.size} need (re)signing"
         by_name = assets.to_h { |asset| [asset.name, asset] }
@@ -315,6 +312,18 @@ module TebakoRelease
       key_file
     end
 
+    # The declared-arm gate (spec 09 §5b): the publish side declares
+    # `pqc_signature` whenever TEBAKO_PQC_RELEASE_SIGNING_KEY is armed, so
+    # the sign pass MUST serve the arm. Armed-but-cannot is a named failure
+    # before anything is signed — never a classical-only ship.
+    def assert_pqc_arm_served!(pqc_key_file, pqc_served)
+      return if pqc_key_file.nil? || pqc_served
+
+      raise SigningGateError,
+            "NAMED FAILURE: TEBAKO_PQC_RELEASE_SIGNING_KEY is armed but this runner's tebako-pkg cannot " \
+            "serve the pqc arm — a shard declaring pqc_signature must ship its .pqc.asc (spec 09 §5b)"
+    end
+
     # Whether this runner's tebako-pkg serves the pqc arm with these keys:
     # a probe file signed through the exact flags the pass uses, and the
     # sidecar either appears or it does not. One extra tool invocation
@@ -382,15 +391,26 @@ module TebakoRelease
       @executor.run(tool, "verify", name, chdir: File.dirname(target.to_s))
       dir = File.dirname(target.to_s)
       asc_file = Pathname.new(File.join(dir, "#{name}.asc"))
+      pqc_file = declare_pqc_arm!(name, dir) if pqc_key_file
       converge_asc(release, asc_file, existing_asc)
       push_oci_asc(name, digest, asc_file, pqc: false) if oci_bundle_target?(name)
-      # The arm the tool served — the probe promised it would.
-      if pqc_key_file
-        pqc_file = Pathname.new(File.join(dir, "#{name}.pqc.asc"))
+      if pqc_file
         converge_asc(release, pqc_file, existing_pqc_asc)
         push_oci_asc(name, digest, pqc_file, pqc: true) if oci_bundle_target?(name)
       end
       puts "#{name}: signed and converged#{" (both arms)" if pqc_key_file}"
+    end
+
+    # The declared pqc arm's sidecar: the probe promised the tool serves
+    # it, so a missing `<name>.pqc.asc` fails named before anything
+    # converges — a declared arm never ships missing (spec 09 §5b).
+    def declare_pqc_arm!(name, dir)
+      path = Pathname.new(File.join(dir, "#{name}.pqc.asc"))
+      return path if path.file?
+
+      raise SigningGateError,
+            "NAMED FAILURE: the declared pqc arm produced no #{name}.pqc.asc — the pqc signature " \
+            "did not materialize (spec 09 §5b)"
     end
 
     # The leg's signature artifacts that already stood on the release
