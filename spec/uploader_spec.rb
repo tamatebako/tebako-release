@@ -250,7 +250,8 @@ RSpec.describe TebakoRelease::Uploader do
   around do |example|
     old = %w[GITHUB_TOKEN TEBAKO_VERSION EXPECTED_ENV_MATRIX EXPECTED_RUBY_MATRIX FORCE_REBUILD AUDIT_ONLY
              BACKFILL_METADATA TEBAKO_PUBLISH_SETTLED_PATH TEBAKO_RELEASE_TAG
-             TEBAKO_RELEASE_SIGNING_ENABLED TEBAKO_RELEASE_SIGNING_KEYID].to_h { |key| [key, ENV.fetch(key, nil)] }
+             TEBAKO_RELEASE_SIGNING_ENABLED TEBAKO_RELEASE_SIGNING_KEYID
+             TEBAKO_PQC_RELEASE_SIGNING_KEY TEBAKO_PQC_RELEASE_SIGNING_KEYID].to_h { |key| [key, ENV.fetch(key, nil)] }
     ENV["GITHUB_TOKEN"] = "test-token"
     ENV["TEBAKO_VERSION"] = SPEC_VERSION
     ENV["EXPECTED_ENV_MATRIX"] = '[{"host":"macos-15","container":null,"os":"macos","arch":"arm64"}]'
@@ -260,6 +261,8 @@ RSpec.describe TebakoRelease::Uploader do
     ENV.delete("TEBAKO_RELEASE_TAG")
     ENV.delete("TEBAKO_RELEASE_SIGNING_ENABLED")
     ENV.delete("TEBAKO_RELEASE_SIGNING_KEYID")
+    ENV.delete("TEBAKO_PQC_RELEASE_SIGNING_KEY")
+    ENV.delete("TEBAKO_PQC_RELEASE_SIGNING_KEYID")
     Dir.mktmpdir do |dir|
       @dir = Pathname.new(dir)
       # The settled-asset ledger (cross-invocation wedge memory) lives in
@@ -2424,7 +2427,66 @@ RSpec.describe TebakoRelease::Uploader do
       entry = fake_manager.build_manifest_entries([package(stem), package("#{stem}.tfs")]).first
 
       expect(entry).not_to have_key(:signature)
+      expect(entry).not_to have_key(:pqc_signature)
       expect(entry[:image]).not_to have_key(:signature)
+      expect(entry[:image]).not_to have_key(:pqc_signature)
+    end
+
+    it "declares the classical arm only when the pqc arm is unarmed (spec 09 §5b additive)" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      entry = fake_manager.build_manifest_entries([package(stem), package("#{stem}.tfs")]).first
+
+      expect(entry[:signature]).to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.asc")
+      expect(entry).not_to have_key(:pqc_signature)
+      expect(entry[:image][:signature]).to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.tfs.asc")
+      expect(entry[:image]).not_to have_key(:pqc_signature)
+    end
+
+    it "declares pqc_signature beside every signature block when the pqc arm is armed" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      ENV["TEBAKO_PQC_RELEASE_SIGNING_KEY"] = "cG5lLWJ5dGVz"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-windows-ucrt64"
+      exe = package("#{stem}.exe")
+      img = package("#{stem}.tfs")
+      dll = package("#{stem}.dll")
+      package("#{stem}.exe.cdx.json")
+      package("#{stem}.tfs.cdx.json")
+
+      entry = fake_manager.build_manifest_entries([exe, img, dll]).first
+
+      # Same-primary rule: no override means the classical key's primary.
+      expect(entry[:pqc_signature]).to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.exe.pqc.asc")
+      expect(entry[:image][:pqc_signature]).to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.tfs.pqc.asc")
+      expect(entry[:dll][:pqc_signature]).to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.dll.pqc.asc")
+      expect(entry[:sbom][:exe][:pqc_signature])
+        .to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.exe.cdx.json.pqc.asc")
+      expect(entry[:sbom][:image][:pqc_signature])
+        .to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.tfs.cdx.json.pqc.asc")
+    end
+
+    it "uses TEBAKO_PQC_RELEASE_SIGNING_KEYID when set (the dual-signature transition)" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      ENV["TEBAKO_PQC_RELEASE_SIGNING_KEY"] = "cG5lLWJ5dGVz"
+      ENV["TEBAKO_PQC_RELEASE_SIGNING_KEYID"] = "0123456789abcdef"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      entry = fake_manager.build_manifest_entries([package(stem)]).first
+
+      expect(entry[:signature]).to eq(keyid: "efc3c250f7862a48", asc: "#{stem}.asc")
+      expect(entry[:pqc_signature]).to eq(keyid: "0123456789abcdef", asc: "#{stem}.pqc.asc")
+    end
+
+    it "fails fast and named when the pqc keyid override is malformed" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      ENV["TEBAKO_PQC_RELEASE_SIGNING_KEY"] = "cG5lLWJ5dGVz"
+      ENV["TEBAKO_PQC_RELEASE_SIGNING_KEYID"] = "NOT-HEX"
+
+      expect { described_class.new }
+        .to raise_error(/TEBAKO_PQC_RELEASE_SIGNING_KEYID must be the signer's 16-lowercase-hex/)
     end
 
     it "fails fast and named when armed with a malformed keyid" do
@@ -2634,6 +2696,24 @@ RSpec.describe TebakoRelease::Uploader do
         .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.tar.gz.asc")
       expect(shard).not_to have_key("signature")
       expect(shard["image"]).not_to have_key("signature")
+    end
+
+    it "declares pqc_signature on the bundle and SBOM blocks when the pqc arm is armed" do
+      ENV["TEBAKO_RELEASE_SIGNING_ENABLED"] = "true"
+      ENV["TEBAKO_RELEASE_SIGNING_KEYID"] = "efc3c250f7862a48"
+      ENV["TEBAKO_PQC_RELEASE_SIGNING_KEY"] = "cG5lLWJ5dGVz"
+      stem = "tebako-runtime-#{SPEC_VERSION}-3.3.7-macos-arm64"
+      stage_packages(stem, "#{stem}.tfs", "#{stem}.cdx.json")
+
+      with_packages { fake_manager.process_release }
+
+      shard = JSON.parse(store.content_for("https://download.test/#{stem}.manifest.json"))
+      expect(shard["bundle"]["signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.tar.gz.asc")
+      expect(shard["bundle"]["pqc_signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.tar.gz.pqc.asc")
+      expect(shard["sbom"]["exe"]["pqc_signature"])
+        .to eq("keyid" => "efc3c250f7862a48", "asc" => "#{stem}.cdx.json.pqc.asc")
     end
 
     # tebako-runtime-ruby#389 (runtime-manifest MINOR 3): the SBOM

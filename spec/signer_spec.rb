@@ -134,9 +134,11 @@ end
 class FakeSignExecutor
   attr_reader :calls
 
-  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true, old_tool: false)
+  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true, old_tool: false, # rubocop:disable Metrics/ParameterLists
+                 pqc_target_missing: false)
     @calls = []
     @pqc_served = pqc_served
+    @pqc_target_missing = pqc_target_missing
     @old_tool = old_tool
     @tool_sha_ok = tool_sha_ok
     @unserved = unserved
@@ -165,6 +167,7 @@ class FakeSignExecutor
     end
     File.write(File.join(chdir, "#{name}.asc"), "ASC-#{name}")
     return unless argv.include?("--pqc-key-file") && @pqc_served
+    return if @pqc_target_missing && name != "probe.bin"
 
     File.write(File.join(chdir, "#{name}.pqc.asc"), "PQC-#{name}")
   end
@@ -507,29 +510,42 @@ RSpec.describe TebakoRelease::Signer do
         .to contain_exactly("pkg-a.asc", "pkg-a.pqc.asc", "pkg-b.asc", "pkg-b.pqc.asc")
     end
 
-    it "signs classical-only, once said, when the runner's tool cannot serve the arm" do
+    it "fails named when armed but the runner's tool cannot serve the arm" do
       stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
       assets = [asset(1, "pkg-a", new), asset(2, "pkg-a.asc", new)]
       signer, client, executor = signer_for(assets, env: pqc_env, pqc_served: false)
       allow(signer).to receive(:sleep)
 
-      expect(signer.sign_release).to eq(:signed)
-
-      # An absent .pqc.asc must not make a converged target stale.
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /TEBAKO_PQC_RELEASE_SIGNING_KEY is armed .* cannot serve the pqc arm.*\.pqc\.asc/)
       expect(executor.sign_calls).to contain_exactly("probe.bin")
       expect(client.uploads).to be_empty
     end
 
-    it "signs classical-only — never a dead sign leg — when the pinned tebako-pkg predates the flag" do
+    it "fails named when the pinned tebako-pkg predates the flag — a declared arm never ships missing" do
       stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
       assets = [asset(1, "pkg-a", new)]
-      signer, client, executor = signer_for(assets, env: pqc_env, old_tool: true)
+      signer, client, _executor = signer_for(assets, env: pqc_env, old_tool: true)
       allow(signer).to receive(:sleep)
 
-      expect(signer.sign_release).to eq(:signed)
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /cannot serve the pqc arm.*spec 09 §5b/)
+      expect(client.uploads).to be_empty
+    end
 
-      expect(executor.sign_calls).to contain_exactly("probe.bin", "pkg-a")
-      expect(client.uploads.map { |u| u[:name] }).to contain_exactly("pkg-a.asc")
+    it "fails named when the tool serves the probe but produces no .pqc.asc for a target" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      executor = FakeSignExecutor.new(pqc_target_missing: true)
+      signer, client, = signer_for(assets, env: pqc_env, executor: executor)
+      allow(signer).to receive(:sleep)
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /declared pqc arm produced no pkg-a\.pqc\.asc/)
+      expect(client.uploads).to be_empty
     end
 
     it "holds the .pqc.asc to the stale rule only when the arm is served" do
