@@ -135,11 +135,14 @@ class FakeSignExecutor
   attr_reader :calls
 
   def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true, old_tool: false, # rubocop:disable Metrics/ParameterLists
-                 pqc_target_missing: false)
+                 pqc_target_missing: false, keyless_pqc: false, keyless_output: "", sign_error: nil)
     @calls = []
     @pqc_served = pqc_served
     @pqc_target_missing = pqc_target_missing
     @old_tool = old_tool
+    @keyless_pqc = keyless_pqc
+    @keyless_output = keyless_output
+    @sign_error = sign_error
     @tool_sha_ok = tool_sha_ok
     @unserved = unserved
     @unfound = unfound
@@ -149,27 +152,38 @@ class FakeSignExecutor
     @calls << [argv, chdir]
     if argv[0] == "gh"
       lag_or_materialize(argv)
+      ""
     elsif argv[1] == "sign"
       fake_sign(argv, chdir)
+    else
+      ""
     end
-    ""
   end
 
   # `tebako-pkg sign` writes the .asc the way the real tool does; the pqc
   # arm appears exactly when the pass passes --pqc-key-file and the fake
   # tool "can serve it" (`pqc_served:` false models a windows build;
-  # `old_tool:` a tebako-pkg that predates the flag, word for word).
-  def fake_sign(argv, chdir)
+  # `old_tool:` a tebako-pkg that predates the flag, word for word). A
+  # keyless sign writes the arms the authority policy granted
+  # (`keyless_pqc:`) and returns the CLI's identity/attestation summary.
+  def fake_sign(argv, chdir) # rubocop:disable Metrics/MethodLength, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
+    raise @sign_error if @sign_error
+
     name = argv.last
     if argv.include?("--pqc-key-file") && @old_tool
       raise TebakoRelease::Signer::SigningGateError,
             "NAMED FAILURE: tebako-pkg exited 1: Error: sign failed: unknown option: --pqc-key-file"
     end
     File.write(File.join(chdir, "#{name}.asc"), "ASC-#{name}")
-    return unless argv.include?("--pqc-key-file") && @pqc_served
-    return if @pqc_target_missing && name != "probe.bin"
+    if argv.include?("--keyless")
+      File.write(File.join(chdir, "#{name}.pqc.asc"), "PQC-#{name}") if @keyless_pqc
+      return @keyless_output
+    end
+    return "" unless argv.include?("--pqc-key-file") && @pqc_served
+    return "" if @pqc_target_missing && name != "probe.bin"
 
     File.write(File.join(chdir, "#{name}.pqc.asc"), "PQC-#{name}")
+    ""
   end
 
   def sign_calls
@@ -372,6 +386,144 @@ RSpec.describe TebakoRelease::Signer do
     signer, = signer_for(assets)
     stale = signer.stale_targets(%w[fresh stale unsigned], assets)
     expect(stale).to contain_exactly("stale", "unsigned")
+  end
+
+  describe "the oidc (keyless) signing mode (spec 09 §11)" do
+    let(:new) { Time.utc(2026, 9, 9) }
+    let(:oidc_env) do
+      { "TEBAKO_RELEASE_SIGNING_ENABLED" => "true",
+        "TEBAKO_RELEASE_SIGNING_MODE" => "oidc",
+        "TEBAKO_SIGNING_AUTHORITY" => "https://authority.test",
+        "TEBAKO_SIGNING_AUDIENCE" => "tebako-release",
+        "TEBAKO_PKG_HOST_ID" => "linux-gnu-x86_64",
+        "TEBAKO_VERSION" => version }
+    end
+
+    def sign_call_for(executor, name)
+      executor.calls.find { |argv, _| argv[1] == "sign" && argv.last == name }
+    end
+
+    it "signs keylessly with the authority and audience flags, verifies, and converges" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new), asset(2, "pkg-b", new), asset(3, "pkg-b.asc", Time.utc(2026, 9, 1))]
+      signer, client, executor = signer_for(assets, env: oidc_env)
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      argv, = sign_call_for(executor, "pkg-a")
+      expect(argv[1..]).to eq(["sign", "--keyless", "--authority", "https://authority.test",
+                               "--audience", "tebako-release", "--no-sums", "pkg-a"])
+      # No key material is materialized or passed, and no arm probe runs.
+      expect(executor.calls.none? { |call, _| call.include?("--key-file") || call.include?("--pqc-key-file") })
+        .to be(true)
+      expect(executor.sign_calls).to contain_exactly("pkg-a", "pkg-b")
+      # The unchanged verify step runs after each sign; the .asc converges.
+      expect(executor.calls.any? { |call, _| call[1..] == %w[verify pkg-a] }).to be(true)
+      expect(client.uploads.map { |u| u[:name] }).to contain_exactly("pkg-a.asc", "pkg-b.asc")
+      expect(client.deletes).to contain_exactly(3)
+    end
+
+    it "requires TEBAKO_SIGNING_AUTHORITY" do
+      signer, = signer_for([], env: oidc_env.except("TEBAKO_SIGNING_AUTHORITY"))
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError, /requires TEBAKO_SIGNING_AUTHORITY/)
+    end
+
+    it "requires TEBAKO_SIGNING_AUDIENCE" do
+      signer, = signer_for([], env: oidc_env.except("TEBAKO_SIGNING_AUDIENCE"))
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError, /requires TEBAKO_SIGNING_AUDIENCE/)
+    end
+
+    it "names both missing settings when neither authority nor audience is set" do
+      signer, = signer_for([], env: oidc_env.except("TEBAKO_SIGNING_AUTHORITY", "TEBAKO_SIGNING_AUDIENCE"))
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /requires TEBAKO_SIGNING_AUTHORITY and TEBAKO_SIGNING_AUDIENCE/)
+    end
+
+    it "fails closed when TEBAKO_RELEASE_SIGNING_KEY is present in oidc mode" do
+      env = oidc_env.merge("TEBAKO_RELEASE_SIGNING_KEY" => Base64.strict_encode64("SIGNING-KEY-BYTES"))
+      signer, = signer_for([], env: env)
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /carries no key material.*TEBAKO_RELEASE_SIGNING_KEY/)
+    end
+
+    it "fails closed when TEBAKO_PQC_RELEASE_SIGNING_KEY is present in oidc mode" do
+      env = oidc_env.merge("TEBAKO_PQC_RELEASE_SIGNING_KEY" => Base64.strict_encode64("PQC-KEY-BYTES"))
+      signer, = signer_for([], env: env)
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /carries no key material.*TEBAKO_PQC_RELEASE_SIGNING_KEY/)
+    end
+
+    it "fails named on an unknown signing mode, never guessing" do
+      signer, = signer_for([], env: enabled_env.merge("TEBAKO_RELEASE_SIGNING_MODE" => "sigstore"))
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /TEBAKO_RELEASE_SIGNING_MODE="sigstore" is not a signing mode/)
+    end
+
+    it "keeps the explicit key-file mode on the existing --key-file path" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      signer, client, executor = signer_for(assets, env: enabled_env.merge("TEBAKO_RELEASE_SIGNING_MODE" => "key-file"))
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      argv, = sign_call_for(executor, "pkg-a")
+      expect(argv).to include("--key-file")
+      expect(argv).not_to include("--keyless")
+      expect(client.uploads.map { |u| u[:name] }).to contain_exactly("pkg-a.asc")
+    end
+
+    it "converges both arms when the authority policy grants classical and pqc" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      executor = FakeSignExecutor.new(keyless_pqc: true)
+      signer, client, = signer_for(assets, env: oidc_env, executor: executor)
+      allow(signer).to receive(:sleep)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(client.uploads.map { |u| u[:name] }).to contain_exactly("pkg-a.asc", "pkg-a.pqc.asc")
+    end
+
+    it "prints the CLI identity/attestation summary and journals the keyless rows" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      identity = "signed 1 artifact(s) with key 0123456789abcdef\n" \
+                 "identity: repository=tamatebako/tebako-runtime-ruby repository_id=1234 " \
+                 "workflow_ref=tamatebako/tebako-runtime-ruby/.github/workflows/publish.yml@refs/tags/v9.9.9"
+      executor = FakeSignExecutor.new(keyless_output: identity)
+      signer, = signer_for(assets, env: oidc_env, executor: executor)
+      allow(signer).to receive(:sleep)
+
+      fragments = ["event=signing-mode mode=oidc",
+                   "authority=https://authority.test audience=tebako-release",
+                   "identity: repository=tamatebako/tebako-runtime-ruby",
+                   "event=keyless-sign"]
+      pattern = Regexp.new(fragments.map { |fragment| Regexp.escape(fragment) }.join(".*"), Regexp::MULTILINE)
+      expect { signer.sign_release }.to output(pattern).to_stdout
+    end
+
+    it "propagates the CLI's named refusal unchanged" do
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      assets = [asset(1, "pkg-a", new)]
+      refusal = TebakoRelease::Signer::SigningGateError.new(
+        "NAMED FAILURE: tebako-pkg exited 1: identity-not-authorized"
+      )
+      executor = FakeSignExecutor.new(sign_error: refusal)
+      signer, client, = signer_for(assets, env: oidc_env, executor: executor)
+      allow(signer).to receive(:sleep)
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError, /identity-not-authorized/)
+      expect(client.uploads).to be_empty
+    end
   end
 
   it "signs every stale target, verifies it, and converges each .asc onto the release" do

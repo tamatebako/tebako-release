@@ -68,6 +68,37 @@ CI then calls `bundle exec tebako-release upload` (publish legs) and
 `bundle exec tebako-release sign` (sign legs). Sign-only consumers can skip
 the adapter and set `TEBAKO_RELEASE_REPO` instead.
 
+## Signing modes (spec 09 §11)
+
+`TEBAKO_RELEASE_SIGNING_ENABLED=true` arms the sign pass (disarmed exits 0,
+unsigned-first). `TEBAKO_RELEASE_SIGNING_MODE` selects how it signs; unset
+and `key-file` are the same mode, and any other value is a named failure.
+
+- **`key-file`** (default) — the long-lived key arm:
+  `TEBAKO_RELEASE_SIGNING_KEY` (base64 armored secret export) and optionally
+  `TEBAKO_PQC_RELEASE_SIGNING_KEY` (the second key whose composite arm signs
+  `<name>.pqc.asc`). The pinned `tebako-pkg` runs
+  `sign --key-file <path> [--pqc-key-file <path>] --no-sums <name>`.
+- **`oidc`** — the keyless CI arm (spec 09 §11.8). The leg carries **no** key
+  material: it fails closed (named `SigningGateError`) when either
+  `TEBAKO_RELEASE_SIGNING_KEY` or `TEBAKO_PQC_RELEASE_SIGNING_KEY` is set,
+  and requires `TEBAKO_SIGNING_AUTHORITY` (the signing authority base URL)
+  and `TEBAKO_SIGNING_AUDIENCE` (the exact OIDC audience). For every stale
+  target the pinned `tebako-pkg` is invoked as
+  `sign --keyless --authority <url> --audience <aud> --no-sums <name>`,
+  which obtains the job's GitHub Actions OIDC token, asks the authority for
+  the arms its policy allows (classical, or classical+pqc), writes
+  `<name>.asc` (and `<name>.pqc.asc` when granted), and writes the signed
+  identity attestation aside as evidence. The gem prints the mode line and
+  the CLI's identity/attestation summary and journals `event=keyless-sign`
+  per artifact, runs the unchanged `tebako-pkg verify` step against the
+  unchanged keyring, and converges every returned `.asc` / `.pqc.asc` onto
+  the release. The authority's refusal codes propagate as named failures.
+
+The flag spelling above is the one spec 09 §11.8 pins for the keyless verb;
+the gem passes the authority and audience explicitly (they are also present
+in the leg's environment for the CLI).
+
 ## force_rebuild, the release-object rule
 
 Payload assets are byte-immutable per name — the uploader **never** deletes a

@@ -54,11 +54,24 @@ module TebakoRelease
   # digest; a download that disagrees with the listing is never signed.
   #
   # Gate (the spec 31 §5 house style): TEBAKO_RELEASE_SIGNING_ENABLED=true
-  # arms the pass; armed + an empty TEBAKO_RELEASE_SIGNING_KEY is a fast
-  # named failure; disarmed exits 0 and the release ships unsigned
+  # arms the pass; disarmed exits 0 and the release ships unsigned
   # (unsigned stays first-class — spec 09 §3). SIGN_ONLY_STEMS scopes the
   # pass to the caller's own write-once names (the in-leg case); empty
   # signs everything stale (the operator backfill case).
+  #
+  # Signing mode (spec 09 §11.7): TEBAKO_RELEASE_SIGNING_MODE selects how
+  # the pass signs — unset / "key-file" keeps the long-lived key-file arm
+  # (armed + an empty TEBAKO_RELEASE_SIGNING_KEY is a fast named failure),
+  # while "oidc" is the keyless arm: it carries NO key material, requires
+  # TEBAKO_SIGNING_AUTHORITY and TEBAKO_SIGNING_AUDIENCE, refuses a key
+  # secret in the env (fail closed), and invokes the pinned tebako-pkg
+  # keyless sign verb (spec 09 §11.8:
+  # `tebako-pkg sign --keyless --authority <url> --audience <aud> --no-sums
+  # <name>`) for every stale target. The authority returns the arms its
+  # policy allows (classical, or classical+pqc); each returned `.asc` /
+  # `.pqc.asc` is converged onto the release and the existing
+  # `tebako-pkg verify` step runs unchanged against the unchanged keyring.
+  # Any other mode spelling is a named failure, never a guess.
   #
   # The PQC arm (spec 09 §5b's dual-signature transition):
   # TEBAKO_PQC_RELEASE_SIGNING_KEY — base64, like the classical secret —
@@ -91,6 +104,15 @@ module TebakoRelease
     # downloads). SIGN_LOCAL_DIR points a consumer whose legs stage bytes
     # elsewhere (openjdk's out/<flavor>-<triplet>/) at this run's dir.
     LOCAL_PACKAGES_DIR = "runtime-packages"
+
+    # The signing mode grammar (spec 09 §11.7): unset / "key-file" is the
+    # existing long-lived-key arm; "oidc" is the keyless authority arm.
+    SIGNING_MODE_KEY_FILE = "key-file"
+    SIGNING_MODE_OIDC = "oidc"
+
+    # The key secrets an oidc-mode leg must NOT carry (spec 09 §11.7): the
+    # authority holds the instrument; CI holds no key material at all.
+    KEY_MATERIAL_ENVS = %w[TEBAKO_RELEASE_SIGNING_KEY TEBAKO_PQC_RELEASE_SIGNING_KEY].freeze
 
     # upload convergence: a tiny metadata asset either lands or cycles.
     # Campaign-scale concurrency — dozens of sign legs replacing .asc
@@ -143,7 +165,12 @@ module TebakoRelease
         puts "release signing disarmed (TEBAKO_RELEASE_SIGNING_ENABLED != 'true') — unsigned-first (spec 09 §3)"
         return :disarmed
       end
-      if signing_key.empty?
+      mode = signing_mode
+      if mode == SIGNING_MODE_OIDC
+        validate_oidc_config!
+        puts "release signing mode: oidc (event=signing-mode mode=oidc) " \
+             "authority=#{signing_authority} audience=#{signing_audience}"
+      elsif signing_key.empty?
         raise SigningGateError,
               "NAMED FAILURE: TEBAKO_RELEASE_SIGNING_ENABLED=true but the TEBAKO_RELEASE_SIGNING_KEY secret is not set"
       end
@@ -152,8 +179,8 @@ module TebakoRelease
       Dir.mktmpdir do |dir|
         work = Pathname.new(dir)
         tool = fetch_verified_tool(work)
-        key_file = materialize_key(work)
-        pqc_key_file = materialize_pqc_key(work)
+        key_file = mode == SIGNING_MODE_KEY_FILE ? materialize_key(work) : nil
+        pqc_key_file = mode == SIGNING_MODE_KEY_FILE ? materialize_pqc_key(work) : nil
         assets = with_transient_retries("release assets") { @client.release_assets(release.url) }
         targets = signature_targets(assets.map(&:name))
         pqc_served = pqc_key_file && pqc_arm_served?(work, tool, key_file, pqc_key_file)
@@ -218,6 +245,56 @@ module TebakoRelease
 
     def enabled?
       @env["TEBAKO_RELEASE_SIGNING_ENABLED"] == "true"
+    end
+
+    # The mode grammar (spec 09 §11.7): unset / "key-file" is the existing
+    # key-file arm; "oidc" is the keyless authority arm; anything else is a
+    # named failure, never a guess.
+    def signing_mode
+      @signing_mode ||= resolve_signing_mode
+    end
+
+    def resolve_signing_mode
+      value = (@env["TEBAKO_RELEASE_SIGNING_MODE"] || "").strip
+      return SIGNING_MODE_KEY_FILE if value.empty?
+      return value if [SIGNING_MODE_KEY_FILE, SIGNING_MODE_OIDC].include?(value)
+
+      raise SigningGateError,
+            "NAMED FAILURE: TEBAKO_RELEASE_SIGNING_MODE=#{value.inspect} is not a signing mode " \
+            "(expected #{SIGNING_MODE_KEY_FILE.inspect} or #{SIGNING_MODE_OIDC.inspect}; spec 09 §11.7)"
+    end
+
+    def keyless?
+      signing_mode == SIGNING_MODE_OIDC
+    end
+
+    # The keyless authority configuration (spec 09 §11.1): explicit in the
+    # leg's env, never defaulted.
+    def signing_authority
+      (@env["TEBAKO_SIGNING_AUTHORITY"] || "").strip
+    end
+
+    def signing_audience
+      (@env["TEBAKO_SIGNING_AUDIENCE"] || "").strip
+    end
+
+    # Fail closed before any tool runs: an oidc-mode leg carries NO key
+    # material (spec 09 §11.7) and names both its authority and audience
+    # (spec 09 §11.8).
+    def validate_oidc_config! # rubocop:disable Metrics/MethodLength, Metrics/AbcSize
+      key_envs = KEY_MATERIAL_ENVS.reject { |var| (@env[var] || "").strip.empty? }
+      unless key_envs.empty?
+        raise SigningGateError,
+              "NAMED FAILURE: TEBAKO_RELEASE_SIGNING_MODE=oidc carries no key material — " \
+              "#{key_envs.join(", ")} is set; unset the signing key secret(s) for keyless signing (spec 09 §11.7)"
+      end
+      missing = []
+      missing << "TEBAKO_SIGNING_AUTHORITY" if signing_authority.empty?
+      missing << "TEBAKO_SIGNING_AUDIENCE" if signing_audience.empty?
+      return if missing.empty?
+
+      raise SigningGateError,
+            "NAMED FAILURE: TEBAKO_RELEASE_SIGNING_MODE=oidc requires #{missing.join(" and ")} (spec 09 §11.8)"
     end
 
     def signing_key
@@ -384,21 +461,63 @@ module TebakoRelease
                else
                  download_served_bytes(work.join("assets"), name, digest)
                end
-      sign_args = ["sign", "--key-file", key_file.to_s]
-      sign_args.push("--pqc-key-file", pqc_key_file.to_s) if pqc_key_file
-      sign_args.push("--no-sums", name)
-      @executor.run(tool, *sign_args, chdir: File.dirname(target.to_s))
-      @executor.run(tool, "verify", name, chdir: File.dirname(target.to_s))
       dir = File.dirname(target.to_s)
+      if keyless?
+        keyless_sign(tool, name, dir)
+      else
+        sign_args = ["sign", "--key-file", key_file.to_s]
+        sign_args.push("--pqc-key-file", pqc_key_file.to_s) if pqc_key_file
+        sign_args.push("--no-sums", name)
+        @executor.run(tool, *sign_args, chdir: dir)
+      end
+      verify_output = @executor.run(tool, "verify", name, chdir: dir)
+      puts verify_output if keyless? && !verify_output.to_s.empty?
       asc_file = Pathname.new(File.join(dir, "#{name}.asc"))
-      pqc_file = declare_pqc_arm!(name, dir) if pqc_key_file
+      if keyless? && !asc_file.file?
+        raise SigningGateError,
+              "NAMED FAILURE: the keyless sign verb produced no #{name}.asc — the authority returned no " \
+              "classical arm for #{name} (spec 09 §11.2)"
+      end
+      pqc_file = if keyless?
+                   keyless_pqc_arm(name, dir)
+                 elsif pqc_key_file
+                   declare_pqc_arm!(name, dir)
+                 end
       converge_asc(release, asc_file, existing_asc)
       push_oci_asc(name, digest, asc_file, pqc: false) if oci_bundle_target?(name)
       if pqc_file
         converge_asc(release, pqc_file, existing_pqc_asc)
         push_oci_asc(name, digest, pqc_file, pqc: true) if oci_bundle_target?(name)
       end
-      puts "#{name}: signed and converged#{" (both arms)" if pqc_key_file}"
+      if keyless?
+        puts "#{name}: keyless-signed and converged (event=keyless-sign)#{" (both arms)" if pqc_file}"
+      else
+        puts "#{name}: signed and converged#{" (both arms)" if pqc_key_file}"
+      end
+    end
+
+    # The keyless sign verb (spec 09 §11.8): the pinned tebako-pkg
+    # `--keyless --authority <url> --audience <aud> --no-sums <name>` obtains
+    # the job's GitHub Actions OIDC token, asks the authority for the arms
+    # its policy allows, writes `<name>.asc` (/ `<name>.pqc.asc`), writes
+    # the attestation aside as evidence and prints the summary; the leg
+    # surfaces that output (the verified identity/attestation summary)
+    # verbatim in the CI log. The unchanged `verify` and `.asc` convergence
+    # steps follow for every returned arm.
+    def keyless_sign(tool, name, dir)
+      output = @executor.run(tool, "sign", "--keyless",
+                             "--authority", signing_authority,
+                             "--audience", signing_audience,
+                             "--no-sums", name, chdir: dir)
+      puts output unless output.to_s.empty?
+    end
+
+    # The pqc arm the authority returned for a keyless target (nil when its
+    # policy granted classical only): the CLI wrote `<name>.pqc.asc` beside
+    # the classical signature.
+    def keyless_pqc_arm(name, dir)
+      path = Pathname.new(File.join(dir, "#{name}.pqc.asc"))
+      path.file? ? path : nil
     end
 
     # The declared pqc arm's sidecar: the probe promised the tool serves
