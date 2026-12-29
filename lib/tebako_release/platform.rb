@@ -28,10 +28,31 @@ module TebakoRelease
       %w[linux-musl arm64] => "linux-musl-arm64"
     }.freeze
 
+    # The spec 38 §3 `org.tebako.triplet` annotation vocabulary (tpkg's
+    # Platform::as_triplet mirror, the parity-checked table above's twin).
+    TRIPLETS = {
+      "windows-ucrt64" => "x86_64-windows-ucrt",
+      "windows-ucrt-arm64" => "aarch64-windows-ucrt",
+      "macos-arm64" => "aarch64-macos",
+      "macos-x86_64" => "x86_64-macos",
+      "linux-gnu-x86_64" => "x86_64-linux-gnu",
+      "linux-gnu-arm64" => "aarch64-linux-gnu",
+      "linux-musl-x86_64" => "x86_64-linux-musl",
+      "linux-musl-arm64" => "aarch64-linux-musl"
+    }.freeze
+
     # The lookup for callers with no detected host (the release pipeline's
     # expected-asset model); the instance path shares the named failure.
     def self.host_id_for(os_id, arch_id)
       HOST_IDS.fetch([os_id, arch_id]) { raise Error, "no release platform id for #{os_id}/#{arch_id}" }
+    end
+
+    # The host triplet for a release platform id (spec 38 §3 annotation);
+    # an unknown id falls back to itself (never a guess at another axis).
+    def self.triplet_for(host_id)
+      return nil if host_id.nil?
+
+      TRIPLETS.fetch(host_id.to_s, host_id.to_s)
     end
 
     def initialize(ostype = RUBY_PLATFORM, arch = RbConfig::CONFIG["host_cpu"])

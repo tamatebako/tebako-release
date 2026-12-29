@@ -113,8 +113,9 @@ module TebakoRelease
       request: { open_timeout: 30, timeout: 600, write_timeout: 600 }
     }.freeze
 
-    def initialize(client: nil, config: nil)
+    def initialize(client: nil, config: nil, oci_publisher: nil)
       @config = config || TebakoRelease.config
+      @oci_publisher = oci_publisher
       validate_environment
       # A fresh copy per client: Octokit/Faraday mutate the request options
       # mid-request ("can't modify frozen Hash" killed the musl publish).
@@ -1094,6 +1095,7 @@ module TebakoRelease
       return audit_release if audit_only?
       return backfill_release if backfill_only?
 
+      validate_oci_policy!
       release = get_or_create_release
       puts "Working with release ID: #{release.id}"
 
@@ -1104,6 +1106,7 @@ module TebakoRelease
       # same leg — spec 13 §2a), so the publish-time gate cannot require
       # them; the coordinator's release-job audit does.
       verify_completeness(release)
+      publish_oci(release)
     end
 
     # The era branch (spec 36): the bundle shape publishes each package's
@@ -1135,6 +1138,7 @@ module TebakoRelease
       upload_blksum_sidecars(release, entries)
       upload_sbom_documents(release, entries)
       entries.each { |entry| ensure_package_metadata(release, entry) }
+      record_oci_bundles(bundles, entries)
       print_settled_summary
     end
 
@@ -1279,9 +1283,115 @@ module TebakoRelease
     # that did not land.
     def ensure_package_metadata(release, entry)
       effective = effective_entry(release, entry)
-      ensure_metadata_asset(release, shard_name_for(effective), "#{JSON.pretty_generate(effective)}\n")
+      shard_name = shard_name_for(effective)
+      content = "#{JSON.pretty_generate(effective)}\n"
+      staged_shards[shard_name] = { content: content, entry: effective }
+      ensure_metadata_asset(release, shard_name, content)
       metadata_assets(effective).each do |name, sha|
         ensure_metadata_asset(release, "#{name}#{SIDECAR_SUFFIX}", "#{sha}  #{name}\n")
+      end
+    end
+
+    # The shard documents as served (the OCI `org.tebako.runtime.shard`
+    # annotation is the shard JSON VERBATIM — spec 38 §3/§5.4).
+    def staged_shards
+      @staged_shards ||= {}
+    end
+
+    # The bundle pairs this leg's OCI sink pushes (spec 38 §7): the
+    # bundle Pathname beside the effective manifest entry the shard
+    # speaks with.
+    def record_oci_bundles(bundles, entries)
+      @oci_bundles = entries.filter_map do |entry|
+        bundle = entry[:bundle]
+        next unless bundle
+
+        { entry: entry, path: bundles[package_stem(bundle[:filename])] }
+      end
+    end
+
+    def oci_publisher
+      @oci_publisher ||= Oci::Publisher.new(config: @config, env: ENV)
+    end
+
+    # Per-file-era lines stay on their git-host releases forever and
+    # never publish to OCI (spec 38 §5); a configured OCI destination on
+    # such a line fails closed by name before any upload.
+    def validate_oci_policy!
+      return unless oci_publisher.enabled?
+      return if bundle_publish?
+
+      raise Error, "OCI runtime publishing requires the bundle-era publish shape (spec 36 §2): this factory " \
+                   "declared bundle_publish? false — per-file-era lines stay on their git-host releases and never " \
+                   "publish to OCI (spec 38 §5)"
+    end
+
+    # The leg's second sink (spec 38 §7): after the GitHub upload and
+    # completeness gate succeed, push each runtime bundle artifact with
+    # its shard annotation under the bundle STEM tag. Dormant unless
+    # OCI_REPO is configured.
+    def publish_oci(release)
+      return unless oci_publisher.enabled?
+
+      (@oci_bundles || []).each { |bundle| push_oci_bundle(release, bundle) }
+    end
+
+    def push_oci_bundle(release, bundle) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+      entry = bundle[:entry]
+      bundle_filename = entry.dig(:bundle, :filename)
+      unless bundle_filename
+        raise Error, "the OCI runtime-bundle push needs the shard's bundle block — re-run with the bundle-era " \
+                     "publish shape (spec 36 §3)"
+      end
+
+      stem = package_stem(bundle_filename)
+      shard = staged_shards["#{stem}#{SHARD_SUFFIX}"]
+      if shard.nil? || shard[:content].nil?
+        raise Error, "the shard #{stem}#{SHARD_SUFFIX} was never staged — the OCI shard annotation has no source"
+      end
+
+      effective = shard[:entry]
+      bundle_filename = effective.dig(:bundle, :filename)
+      bytes = oci_bundle_bytes(release, bundle_filename, effective.dig(:bundle, :sha256), bundle[:path])
+      outcome = oci_publisher.push_runtime_bundle(
+        stem: stem,
+        bundle_filename: bundle_filename,
+        bundle_bytes: bytes,
+        shard_json: shard[:content]
+      )
+      note_oci_outcome(oci_publisher.repo, outcome)
+    end
+
+    # The bytes the release serves for this bundle (byte-truthful for a
+    # settled package: the local build may differ from the previous
+    # entry's pin, so the release asset is the source); the shard's
+    # bundle pin must agree.
+    def oci_bundle_bytes(release, bundle_filename, expected_sha, local_path) # rubocop:disable Metrics/MethodLength
+      if local_path && Pathname.new(local_path).file? &&
+         Digest::SHA256.file(local_path).hexdigest == expected_sha
+        return File.binread(local_path)
+      end
+
+      asset = find_asset(release, bundle_filename)
+      unless asset
+        raise Error, "the OCI runtime bundle #{bundle_filename} is not on the release — nothing truthful to push"
+      end
+
+      bytes = with_transient_retries("download #{bundle_filename}") do
+        @client.get(asset.browser_download_url)
+      end.to_s
+      actual = Digest::SHA256.hexdigest(bytes)
+      return bytes if actual == expected_sha
+
+      raise Error, "the release asset #{bundle_filename} hashes to #{actual}, the shard pins #{expected_sha} — " \
+                   "refusing to push a disagreement to OCI"
+    end
+
+    def note_oci_outcome(repo, outcome)
+      if outcome.skipped
+        puts "#{repo}:#{outcome.tag} already names these bytes — the idempotent re-publish skip"
+      else
+        puts "Pushed OCI runtime bundle #{outcome.origin} (tag #{outcome.tag})"
       end
     end
 
