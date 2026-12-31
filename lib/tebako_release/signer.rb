@@ -31,6 +31,7 @@ require "fileutils"
 require "open3"
 require "pathname"
 require "tmpdir"
+require "yaml"
 
 module TebakoRelease
   # Signs one factory release (tebako spec 09 §5, the no-fold rule): EVERY
@@ -48,10 +49,18 @@ module TebakoRelease
   # The signing tool is the LATEST tamatebako/tebako release's tebako-pkg
   # for THIS runner's platform (TEBAKO_PKG_HOST_ID overrides the
   # detection), pinned by asset name and sha256-verified against that
-  # release's own sidecar before it runs. Every signed byte is
-  # provenance-checked against the release listing's digest: the leg's
-  # own workspace bytes are used only when they hash to the listed
-  # digest; a download that disagrees with the listing is never signed.
+  # release's own sidecar before it runs. Each candidate is PROBED with
+  # the release key (a one-line detached sign, the product's
+  # sign-release.sh probe) before it is chosen: a signer that cannot sign
+  # the key (v2.8.112's `passphrase-missing`) is skipped loudly and the
+  # walk continues to the previous complete release, so one bad product
+  # release never stops every factory publish. TEBAKO_SIGNER_VERSION (or
+  # a `signer_version` field in the factory contract) pins one release's
+  # tebako-pkg as the only candidate, verified by its sidecar and failing
+  # named when it cannot sign. Every signed byte is provenance-checked
+  # against the release listing's digest: the leg's own workspace bytes
+  # are used only when they hash to the listed digest; a download that
+  # disagrees with the listing is never signed.
   #
   # Gate (the spec 31 §5 house style): TEBAKO_RELEASE_SIGNING_ENABLED=true
   # arms the pass; disarmed exits 0 and the release ships unsigned
@@ -97,6 +106,11 @@ module TebakoRelease
     # Armed-but-cannot, provenance, and coverage failures: the pass never
     # ships a partially signed release silently.
     class SigningGateError < StandardError; end
+
+    # A signer candidate that failed the one-line signer probe (it could not
+    # detach-sign with the release key): internal, drives the walk to the
+    # next candidate. The pass itself fails with SigningGateError.
+    class SignerProbeFailure < StandardError; end
 
     # This run's fresh package bytes, materialized in the leg's workspace —
     # signing prefers them over a re-download, but only when they hash to
@@ -178,8 +192,8 @@ module TebakoRelease
       release = find_release
       Dir.mktmpdir do |dir|
         work = Pathname.new(dir)
-        tool = fetch_verified_tool(work)
         key_file = mode == SIGNING_MODE_KEY_FILE ? materialize_key(work) : nil
+        tool = fetch_verified_tool(work, key_file)
         pqc_key_file = mode == SIGNING_MODE_KEY_FILE ? materialize_pqc_key(work) : nil
         assets = with_transient_retries("release assets") { @client.release_assets(release.url) }
         targets = signature_targets(assets.map(&:name))
@@ -425,11 +439,35 @@ module TebakoRelease
       served
     end
 
-    # The latest tebako release's tebako-pkg for this runner's platform,
-    # provenance-pinned: downloaded with its .sha256 sidecar and executed
-    # only when the digest matches.
-    def fetch_verified_tool(work) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
-      release, tool_name = tool_release_with_asset
+    # The signing tool for this runner's platform, provenance-pinned: each
+    # candidate is downloaded with its .sha256 sidecar and executed only when
+    # the digest matches, then PROBED with the release key before it is
+    # chosen. The v2.8.112 lesson: a tebako-pkg that cannot sign the org's
+    # subkeys-only release key (`passphrase-missing`) must not stop every
+    # factory publish — the probe skips it loudly and the walk continues to
+    # the previous complete release. A pinned signer (signer_pin) is the
+    # only candidate: no fallback, and its probe failure is a named failure.
+    def fetch_verified_tool(work, key_file) # rubocop:disable Metrics/MethodLength
+      @tried_signers = []
+      tool_release_candidates.each do |release, tool_name|
+        tool = download_verified_tool(work, release, tool_name)
+        begin
+          probe_signer(tool, key_file, work)
+        rescue SignerProbeFailure => e
+          skip_signer(tool_name, release, e)
+          next
+        end
+        announce_fallback(@tried_release_tags.first, release.tag_name) if fallback?(release)
+        puts "signing tool: #{tool_name} from #{release.tag_name}"
+        return tool
+      end
+      raise_no_signer!
+    end
+
+    # One candidate's bytes, provenance-checked against the release's own
+    # .sha256 sidecar. A digest disagreement is a hard provenance failure,
+    # never a reason to walk on to another signer.
+    def download_verified_tool(work, release, tool_name) # rubocop:disable Metrics/MethodLength
       tool_dir = work.join("tool")
       FileUtils.mkdir_p(tool_dir)
       @executor.run("gh", "release", "download", release.tag_name, "--repo", @config.tool_repo,
@@ -446,6 +484,160 @@ module TebakoRelease
 
       tool.chmod(0o755)
       tool.to_s
+    end
+
+    # The one-line detached-sign probe the product's sign-release.sh runs
+    # before it chooses a signer: a tiny file signed through the exact flags
+    # the pass uses, with the same release key. Exit 0 AND the .asc must
+    # both materialize; anything else is a signer that cannot sign. Keyless
+    # mode carries no key to probe with.
+    def probe_signer(tool, key_file, work) # rubocop:disable Metrics/MethodLength
+      return if key_file.nil?
+
+      probe_dir = work.join("signer-probe")
+      FileUtils.mkdir_p(probe_dir)
+      probe = "probe.txt"
+      File.write(probe_dir.join(probe), "tebako signer probe\n")
+      begin
+        @executor.run(tool, "sign", "--key-file", key_file.to_s, "--no-sums", probe, chdir: probe_dir.to_s)
+        return if probe_dir.join("#{probe}.asc").file?
+
+        raise SignerProbeFailure, "the probe sign exited 0 but produced no #{probe}.asc"
+      rescue SigningGateError => e
+        raise SignerProbeFailure, e.message
+      end
+    ensure
+      FileUtils.remove_entry(probe_dir) if probe_dir&.exist?
+    end
+
+    # A probed signer that cannot sign: a pinned signer fails named at once;
+    # otherwise the skip is logged loudly and the walk continues.
+    def skip_signer(tool_name, release, error)
+      @tried_signers << "#{tool_name} from #{release.tag_name}: #{error.message}"
+      if signer_pin
+        raise SigningGateError,
+              "NAMED FAILURE: the pinned signer #{tool_name} from #{release.tag_name} " \
+              "(#{@signer_pin_source}=#{@signer_pin}) failed the signer probe — #{error.message}"
+      end
+
+      puts "skipping release #{release.tag_name}: #{tool_name} failed the signer probe — #{error.message}"
+    end
+
+    def fallback?(release)
+      !signer_pin && release.tag_name != @tried_release_tags.first
+    end
+
+    # Every candidate is exhausted: with no candidate at all the missing
+    # asset is named (the original failure); with probed candidates, EVERY
+    # one is named with the engine's error beside it.
+    def raise_no_signer!
+      if @tried_signers.empty?
+        raise SigningGateError,
+              "NAMED FAILURE: no tebako-pkg #{tool_host_id} asset (+ .sha256) on any of the " \
+              "latest #{@tried_release_tags.length} #{@config.tool_repo} release(s) " \
+              "(#{@tried_release_tags.join(", ")})"
+      end
+
+      raise SigningGateError,
+            "NAMED FAILURE: none of the #{@tried_signers.size} provenance-checked " \
+            "#{@config.tool_repo} tebako-pkg #{tool_host_id} signer(s) could sign with the release key:\n" +
+            @tried_signers.map { |detail| "  - #{detail}" }.join("\n")
+    end
+
+    # The explicit signer pin: TEBAKO_SIGNER_VERSION (a tamatebako/tebako
+    # release tag or version: "2.8.111" / "v2.8.111"), else the factory
+    # contract's `signer_version` field. A pin holds a known-good signer
+    # without waiting for a product release.
+    def signer_pin
+      return @signer_pin if defined?(@signer_pin)
+
+      raw, source = env_signer_pin
+      raw, source = contract_signer_pin if raw.empty?
+      @signer_pin = raw.empty? ? nil : normalize_signer_pin(raw, source)
+    end
+
+    def env_signer_pin
+      [(@env["TEBAKO_SIGNER_VERSION"] || "").strip, "TEBAKO_SIGNER_VERSION"]
+    end
+
+    def contract_signer_pin
+      path = @config.contract_yml
+      return ["", nil] if path.nil? || !File.file?(path)
+
+      data = YAML.load_file(path)
+      value = data.is_a?(Hash) ? data["signer_version"] : nil
+      [value.to_s.strip, "#{File.basename(path)} signer_version"]
+    end
+
+    def normalize_signer_pin(raw, source)
+      tag = raw.start_with?("v") ? raw : "v#{raw}"
+      unless tag.match?(/\Av\d+\.\d+\.\d+([-+][0-9A-Za-z.]+)?\z/)
+        raise SigningGateError,
+              "NAMED FAILURE: #{source}=#{raw.inspect} is not a tamatebako/tebako release tag or version " \
+              "(expected e.g. 2.8.111 or v2.8.111)"
+      end
+
+      @signer_pin_source = source
+      tag
+    end
+
+    # The signer candidates, lazily: the pinned release only, or the newest
+    # release that CARRIES this host's tebako-pkg + .sha256 sidecar first,
+    # then older releases newest→oldest. A release publishes its assets over
+    # tens of minutes after its object appears, and the ruby factory's
+    # v0.17.23 lost every macOS sign leg to exactly that window; the newest
+    # release is tried first and costs what it always did, and only on a
+    # miss does the walk list the recent releases (one small call). Drafts
+    # are never a source.
+    def tool_release_candidates # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+      Enumerator.new do |yielder|
+        @tried_release_tags = []
+        if signer_pin
+          release = pinned_signer_release(signer_pin)
+          @tried_release_tags << release.tag_name
+          yielder << [release, pinned_tool_asset_on(release)]
+          next
+        end
+        latest = with_transient_retries("latest #{@config.tool_repo} release") do
+          @client.latest_release(@config.tool_repo)
+        end
+        @tried_release_tags << latest.tag_name
+        name = tool_asset_on(latest)
+        yielder << [latest, name] if name
+        older_tool_releases(latest.tag_name).each do |release|
+          next if release.draft
+
+          @tried_release_tags << release.tag_name
+          name = tool_asset_on(release)
+          yielder << [release, name] if name
+        end
+      end
+    end
+
+    def pinned_signer_release(tag) # rubocop:disable Metrics/MethodLength
+      release = with_transient_retries("pinned signer release #{tag}") do
+        @client.release_for_tag(@config.tool_repo, tag)
+      end
+      if release.draft
+        raise SigningGateError,
+              "NAMED FAILURE: the pinned signer release #{tag} is a draft — a draft is never a signing tool"
+      end
+
+      release
+    rescue Octokit::NotFound
+      raise SigningGateError,
+            "NAMED FAILURE: the pinned signer release #{tag} was not found in #{@config.tool_repo} " \
+            "(#{@signer_pin_source}=#{@signer_pin})"
+    end
+
+    def pinned_tool_asset_on(release)
+      name = tool_asset_on(release)
+      return name if name
+
+      raise SigningGateError,
+            "NAMED FAILURE: the pinned signer release #{release.tag_name} carries no tebako-pkg " \
+            "#{tool_host_id} asset (+ .sha256) in #{@config.tool_repo} " \
+            "(#{@signer_pin_source}=#{@signer_pin})"
     end
 
     # One stale target: the leg's own workspace bytes when they hash to the
@@ -603,39 +795,6 @@ module TebakoRelease
       sidecar.nil? || sidecar.updated_at < by_name.fetch(name).updated_at
     end
 
-    # The newest tool release that actually CARRIES this host's tebako-pkg
-    # and its .sha256 sidecar — not simply the newest release. A release
-    # publishes its assets over tens of minutes after its object appears,
-    # and the ruby factory's v0.17.23 lost every macOS sign leg to exactly
-    # that window (its publish signed at 00:32Z against a tebako release
-    # published at 00:23Z: "NAMED FAILURE: no tebako-pkg linux-gnu-x86_64
-    # asset on v2.8.102"). The newest release is tried first and costs
-    # what it always did; only on a miss does the walk list the recent
-    # releases (one small call) and take the first that can be
-    # provenance-checked. Drafts are never a source.
-    def tool_release_with_asset # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
-      latest = with_transient_retries("latest #{@config.tool_repo} release") do
-        @client.latest_release(@config.tool_repo)
-      end
-      name = tool_asset_on(latest)
-      return [latest, name] if name
-
-      tried = [latest.tag_name]
-      older_tool_releases(latest.tag_name).each do |release|
-        next if release.draft
-
-        tried << release.tag_name
-        name = tool_asset_on(release)
-        next unless name
-
-        announce_fallback(latest, release)
-        return [release, name]
-      end
-      raise SigningGateError,
-            "NAMED FAILURE: no tebako-pkg #{tool_host_id} asset (+ .sha256) on any of the " \
-            "latest #{tried.length} #{@config.tool_repo} release(s) (#{tried.join(", ")})"
-    end
-
     # The host's tebako-pkg asset name on `release`, when the release
     # carries it WITH its .sha256 sidecar (the provenance check's other
     # half); nil otherwise.
@@ -650,9 +809,9 @@ module TebakoRelease
       name
     end
 
-    def announce_fallback(latest, chosen)
-      puts "#{latest.tag_name} carries no tebako-pkg #{tool_host_id} asset yet — taking " \
-           "#{chosen.tag_name} (a release publishes its assets over tens of minutes; the " \
+    def announce_fallback(latest_tag, chosen_tag)
+      puts "#{latest_tag} carries no tebako-pkg #{tool_host_id} asset yet — taking " \
+           "#{chosen_tag} (a release publishes its assets over tens of minutes; the " \
            "signer never depends on a half-published one)"
     end
 

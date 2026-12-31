@@ -22,6 +22,8 @@ SignSpecRelease = Struct.new(:url, :tag_name, :draft)
 # single-asset read path by delete_propagation polls — the 0.16.32 smoke
 # night's authoritative-store lag (tebako-release#12).
 class FakeSignClient
+  TOOL_REPO = "tamatebako/tebako"
+
   attr_reader :uploads, :deletes, :tags, :attempts
   attr_accessor :delete_propagation
 
@@ -51,10 +53,24 @@ class FakeSignClient
     raise @failures[call].shift unless @failures[call].empty?
   end
 
-  def release_for_tag(_repo, tag)
+  def release_for_tag(repo, tag)
+    return tool_release_for_tag(tag) if repo == TOOL_REPO
+
     attempt(:release_for_tag)
     @tags << tag
     @release
+  end
+
+  # A pinned signer's release lookup (TEBAKO_SIGNER_VERSION): the tool
+  # repo answers from the same tool-release table the walk reads.
+  def tool_release_for_tag(tag)
+    attempt(:tool_release_for_tag)
+    return @tool_release if @tool_release.tag_name == tag
+
+    entry = @older_tool_releases.find { |candidate| candidate[:release].tag_name == tag }
+    return entry[:release] if entry
+
+    raise Octokit::NotFound
   end
 
   def latest_release(_repo)
@@ -134,9 +150,12 @@ end
 class FakeSignExecutor
   attr_reader :calls
 
-  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true, old_tool: false, # rubocop:disable Metrics/ParameterLists
-                 pqc_target_missing: false, keyless_pqc: false, keyless_output: "", sign_error: nil)
+  def initialize(tool_sha_ok: true, unserved: {}, unfound: {}, pqc_served: true, old_tool: false, # rubocop:disable Metrics/ParameterLists, Metrics/MethodLength
+                 pqc_target_missing: false, keyless_pqc: false, keyless_output: "", sign_error: nil,
+                 probe_fail_versions: [], probe_silent_versions: [])
     @calls = []
+    @probe_fail_versions = probe_fail_versions
+    @probe_silent_versions = probe_silent_versions
     @pqc_served = pqc_served
     @pqc_target_missing = pqc_target_missing
     @old_tool = old_tool
@@ -166,8 +185,11 @@ class FakeSignExecutor
   # `old_tool:` a tebako-pkg that predates the flag, word for word). A
   # keyless sign writes the arms the authority policy granted
   # (`keyless_pqc:`) and returns the CLI's identity/attestation summary.
-  def fake_sign(argv, chdir) # rubocop:disable Metrics/MethodLength, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
+  def fake_sign(argv, chdir) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
     raise @sign_error if @sign_error
+
+    return fake_probe_failure(argv) if signer_probe?(argv, @probe_fail_versions)
+    return "" if signer_probe?(argv, @probe_silent_versions)
 
     name = argv.last
     if argv.include?("--pqc-key-file") && @old_tool
@@ -184,6 +206,19 @@ class FakeSignExecutor
 
     File.write(File.join(chdir, "#{name}.pqc.asc"), "PQC-#{name}")
     ""
+  end
+
+  # The signer probe of a tebako-pkg built from a failing version: the
+  # v2.8.112 wording, word for word (the release key is subkeys-only; the
+  # tool refused it as passphrase-missing).
+  def fake_probe_failure(argv)
+    raise TebakoRelease::Signer::SigningGateError,
+          "NAMED FAILURE: `#{argv.join(" ")}` exited 1: Error: sign failed: " \
+          "passphrase-missing: the signing key is passphrase-protected"
+  end
+
+  def signer_probe?(argv, versions)
+    argv.last == "probe.txt" && versions.any? { |version| argv[0].include?(version) }
   end
 
   def sign_calls
@@ -540,7 +575,7 @@ RSpec.describe TebakoRelease::Signer do
     expect(signer.sign_release).to eq(:signed)
 
     # pkg-a was already converged — never re-signed, never re-uploaded.
-    expect(executor.sign_calls).to contain_exactly("pkg-b", "pkg-b.sha256", "pkg-b.manifest.json")
+    expect(executor.sign_calls).to contain_exactly("probe.txt", "pkg-b", "pkg-b.sha256", "pkg-b.manifest.json")
     expect(client.uploads.map { |u| u[:name] })
       .to contain_exactly("pkg-b.asc", "pkg-b.sha256.asc", "pkg-b.manifest.json.asc")
     # The stale .asc was deleted before the replacement landed.
@@ -622,6 +657,213 @@ RSpec.describe TebakoRelease::Signer do
     end
   end
 
+  # tebako-release#43: a bad product release must not stop every factory
+  # publish. Every signer candidate is probed with the release key before
+  # it is chosen; a failing candidate is skipped loudly and the walk goes
+  # on to the previous complete release. TEBAKO_SIGNER_VERSION (or the
+  # contract's signer_version) pins one release as the only candidate.
+  describe "the signer probe and the explicit pin (tebako-release#43)" do
+    let(:new) { Time.utc(2026, 9, 9) }
+    let(:latest_release) { SignSpecRelease.new("https://api.test/releases/12", "v2.8.112") }
+    let(:previous_release) { SignSpecRelease.new("https://api.test/releases/11", "v2.8.111") }
+    let(:latest_tool_assets) { tool_assets_for("2.8.112") }
+    let(:previous_tool_assets) { tool_assets_for("2.8.111") }
+
+    def tool_assets_for(version)
+      [SignSpecAsset.new(900, "tebako-pkg-#{version}-linux-gnu-x86_64", nil, new, "u/t"),
+       SignSpecAsset.new(901, "tebako-pkg-#{version}-linux-gnu-x86_64.sha256", nil, new, "u/t.sha")]
+    end
+
+    def signer_with_signers(probe: FakeSignExecutor.new, env: enabled_env, config: nil,
+                            older: [{ release: previous_release, assets: previous_tool_assets }],
+                            tool_assets: latest_tool_assets)
+      stub_const("TebakoRelease::Signer::CONVERGENCE_DELAYS", [0, 0, 0])
+      client = FakeSignClient.new(release: release, assets: [asset(1, "pkg-a", new)],
+                                  tool_release: latest_release, tool_assets: tool_assets,
+                                  older_tool_releases: older)
+      signer = TebakoRelease::Signer.new(client: client, executor: probe, env: env, config: config)
+      allow(signer).to receive(:sleep)
+      [signer, client, probe]
+    end
+
+    def tool_download_tags(executor)
+      tool_calls = executor.calls.select do |argv, _|
+        argv.each_index.any? { |index| argv[index] == "--pattern" && argv[index + 1].start_with?("tebako-pkg-") }
+      end
+      tool_calls.map { |argv, _| argv[3] }.uniq
+    end
+
+    def signer_binary_for(executor, target)
+      call = executor.calls.find { |argv, _| argv[1] == "sign" && argv.last == target }
+      call[0][0]
+    end
+
+    it "uses the latest signer when the probe passes" do
+      signer, _client, executor = signer_with_signers
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(tool_download_tags(executor)).to eq(["v2.8.112"])
+      expect(signer_binary_for(executor, "pkg-a")).to include("tebako-pkg-2.8.112-")
+      probe_argv, = executor.calls.find { |argv, _| argv.last == "probe.txt" }
+      expect(probe_argv[1..]).to eq(["sign", "--key-file", probe_argv[3], "--no-sums", "probe.txt"])
+      expect(File.basename(probe_argv[3])).to eq("release-key.asc")
+    end
+
+    it "falls back to the previous complete release when the latest fails the probe, and logs the skip" do
+      probe = FakeSignExecutor.new(probe_fail_versions: ["2.8.112"])
+      signer, client, executor = signer_with_signers(probe: probe)
+
+      expect { expect(signer.sign_release).to eq(:signed) }
+        .to output(/skipping release v2\.8\.112: tebako-pkg-2\.8\.112-linux-gnu-x86_64 failed the signer probe/)
+        .to_stdout
+
+      expect(tool_download_tags(executor)).to eq(["v2.8.112", "v2.8.111"])
+      expect(signer_binary_for(executor, "pkg-a")).to include("tebako-pkg-2.8.111-")
+      expect(client.uploads.map { |u| u[:name] }).to include("pkg-a.asc")
+    end
+
+    it "skips a signer whose probe exits 0 without producing the .asc" do
+      probe = FakeSignExecutor.new(probe_silent_versions: ["2.8.112"])
+      signer, _client, executor = signer_with_signers(probe: probe)
+
+      expect { expect(signer.sign_release).to eq(:signed) }
+        .to output(/skipping release v2\.8\.112: .*the probe sign exited 0 but produced no probe\.txt\.asc/)
+        .to_stdout
+      expect(signer_binary_for(executor, "pkg-a")).to include("tebako-pkg-2.8.111-")
+    end
+
+    it "fails named naming every candidate and the engine's error when no candidate signs" do
+      probe = FakeSignExecutor.new(probe_fail_versions: ["2.8.112", "2.8.111"])
+      signer, client, = signer_with_signers(probe: probe)
+      error = nil
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError) { |raised| error = raised }
+
+      expect(error.message).to include("none of the 2 provenance-checked",
+                                       "tebako-pkg-2.8.112-linux-gnu-x86_64 from v2.8.112",
+                                       "tebako-pkg-2.8.111-linux-gnu-x86_64 from v2.8.111",
+                                       "passphrase-missing")
+      expect(client.uploads).to be_empty
+    end
+
+    it "honours TEBAKO_SIGNER_VERSION as the only candidate, verified by its sidecar" do
+      env = enabled_env.merge("TEBAKO_SIGNER_VERSION" => "2.8.111")
+      signer, client, executor = signer_with_signers(env: env)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(tool_download_tags(executor)).to eq(["v2.8.111"])
+      expect(executor.download_patterns).to include("tebako-pkg-2.8.111-linux-gnu-x86_64",
+                                                    "tebako-pkg-2.8.111-linux-gnu-x86_64.sha256")
+      expect(signer_binary_for(executor, "pkg-a")).to include("tebako-pkg-2.8.111-")
+      expect(client.attempts[:latest_release]).to eq(0)
+    end
+
+    it "accepts the v-prefixed pin spelling" do
+      env = enabled_env.merge("TEBAKO_SIGNER_VERSION" => "v2.8.111")
+      signer, _client, executor = signer_with_signers(env: env)
+
+      expect(signer.sign_release).to eq(:signed)
+      expect(tool_download_tags(executor)).to eq(["v2.8.111"])
+    end
+
+    it "fails named when the pinned signer cannot sign, without walking to another release" do
+      env = enabled_env.merge("TEBAKO_SIGNER_VERSION" => "2.8.112")
+      probe = FakeSignExecutor.new(probe_fail_versions: ["2.8.112"])
+      signer, client, executor = signer_with_signers(probe: probe, env: env)
+      message = Regexp.new(
+        "pinned signer tebako-pkg-2\\.8\\.112-linux-gnu-x86_64 from v2\\.8\\.112 " \
+        "\\(TEBAKO_SIGNER_VERSION=v2\\.8\\.112\\) failed the signer probe — .*passphrase-missing"
+      )
+
+      expect do
+        expect { signer.sign_release }.to raise_error(TebakoRelease::Signer::SigningGateError, message)
+      end.not_to output(/skipping release/).to_stdout
+      expect(tool_download_tags(executor)).to eq(["v2.8.112"])
+      expect(client.uploads).to be_empty
+    end
+
+    it "fails named when the pinned release does not exist" do
+      signer, = signer_with_signers(env: enabled_env.merge("TEBAKO_SIGNER_VERSION" => "2.8.999"))
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        %r{pinned signer release v2\.8\.999 was not found in tamatebako/tebako})
+    end
+
+    it "fails named when the pinned release carries no tebako-pkg asset" do
+      signer, = signer_with_signers(env: enabled_env.merge("TEBAKO_SIGNER_VERSION" => "2.8.111"),
+                                    older: [{ release: previous_release, assets: [] }])
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /pinned signer release v2\.8\.111 carries no tebako-pkg linux-gnu-x86_64 asset/)
+    end
+
+    it "fails named on a malformed pin, never guessing" do
+      signer, = signer_with_signers(env: enabled_env.merge("TEBAKO_SIGNER_VERSION" => "latest"))
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        %r{TEBAKO_SIGNER_VERSION="latest" is not a tamatebako/tebako release tag or version})
+    end
+
+    it "verifies the pinned signer against the release's own .sha256 sidecar" do
+      probe = FakeSignExecutor.new(tool_sha_ok: false)
+      signer, = signer_with_signers(probe: probe,
+                                    env: enabled_env.merge("TEBAKO_SIGNER_VERSION" => "2.8.111"))
+
+      expect { signer.sign_release }
+        .to raise_error(TebakoRelease::Signer::SigningGateError,
+                        /signing tool tebako-pkg-2\.8\.111-linux-gnu-x86_64 failed its provenance check/)
+    end
+
+    it "reads signer_version from the factory contract when TEBAKO_SIGNER_VERSION is unset" do
+      Dir.mktmpdir do |dir|
+        contract = File.join(dir, "contract.yml")
+        File.write(contract, "contract_version: 2\nsigner_version: \"v2.8.111\"\n")
+        config = TebakoRelease::Config.new(repo: "tamatebako/tebako-runtime-ruby", language: "ruby",
+                                           contract_yml: contract, adapter: SpecAdapter.new)
+        signer, _client, executor = signer_with_signers(config: config)
+
+        expect(signer.sign_release).to eq(:signed)
+        expect(tool_download_tags(executor)).to eq(["v2.8.111"])
+      end
+    end
+
+    it "prefers TEBAKO_SIGNER_VERSION over the contract's signer_version" do
+      Dir.mktmpdir do |dir|
+        contract = File.join(dir, "contract.yml")
+        File.write(contract, "contract_version: 2\nsigner_version: \"v2.8.111\"\n")
+        config = TebakoRelease::Config.new(repo: "tamatebako/tebako-runtime-ruby", language: "ruby",
+                                           contract_yml: contract, adapter: SpecAdapter.new)
+        env = enabled_env.merge("TEBAKO_SIGNER_VERSION" => "2.8.112")
+        signer, _client, executor = signer_with_signers(config: config, env: env)
+
+        expect(signer.sign_release).to eq(:signed)
+        expect(tool_download_tags(executor)).to eq(["v2.8.112"])
+      end
+    end
+
+    it "pins the signer in keyless mode too, with no probe (there is no key to probe)" do
+      oidc_env = { "TEBAKO_RELEASE_SIGNING_ENABLED" => "true",
+                   "TEBAKO_RELEASE_SIGNING_MODE" => "oidc",
+                   "TEBAKO_SIGNING_AUTHORITY" => "https://authority.test",
+                   "TEBAKO_SIGNING_AUDIENCE" => "tebako-release",
+                   "TEBAKO_PKG_HOST_ID" => "linux-gnu-x86_64",
+                   "TEBAKO_VERSION" => version,
+                   "TEBAKO_SIGNER_VERSION" => "2.8.111" }
+      signer, _client, executor = signer_with_signers(env: oidc_env)
+
+      expect(signer.sign_release).to eq(:signed)
+
+      expect(executor.calls.none? { |argv, _| argv.last == "probe.txt" }).to be(true)
+      expect(signer_binary_for(executor, "pkg-a")).to include("tebako-pkg-2.8.111-")
+    end
+  end
+
   describe "the pqc arm (the dual-signature transition)" do
     let(:new) { Time.utc(2026, 9, 9) }
     let(:old) { Time.utc(2026, 9, 1) }
@@ -650,9 +892,10 @@ RSpec.describe TebakoRelease::Signer do
       # The probe runs through the pass's own flags, then every target
       # carries both keys.
       sign_calls = executor.calls.select { |argv, _| argv[1] == "sign" }
-      expect(sign_calls.first[0].last).to eq("probe.bin")
-      expect(sign_calls.drop(1).map { |argv, _| argv.last }).to contain_exactly("pkg-a", "pkg-b")
-      expect(sign_calls.all? { |argv, _| argv.include?("--pqc-key-file") }).to be(true)
+      expect(sign_calls[0][0].last).to eq("probe.txt")
+      expect(sign_calls[1][0].last).to eq("probe.bin")
+      expect(sign_calls.drop(2).map { |argv, _| argv.last }).to contain_exactly("pkg-a", "pkg-b")
+      expect(sign_calls.drop(1).all? { |argv, _| argv.include?("--pqc-key-file") }).to be(true)
       key_files = flag_values(sign_calls, "--key-file")
       pqc_files = flag_values(sign_calls, "--pqc-key-file")
       expect(key_files.uniq.map { |f| File.basename(f) }).to eq(["release-key.asc"])
@@ -671,7 +914,7 @@ RSpec.describe TebakoRelease::Signer do
       expect { signer.sign_release }
         .to raise_error(TebakoRelease::Signer::SigningGateError,
                         /TEBAKO_PQC_RELEASE_SIGNING_KEY is armed .* cannot serve the pqc arm.*\.pqc\.asc/)
-      expect(executor.sign_calls).to contain_exactly("probe.bin")
+      expect(executor.sign_calls).to contain_exactly("probe.txt", "probe.bin")
       expect(client.uploads).to be_empty
     end
 
@@ -730,7 +973,7 @@ RSpec.describe TebakoRelease::Signer do
       File.write(File.join(dir, "runtime-packages", "pkg-local"), "BYTES-pkg-local")
       Dir.chdir(dir) { expect(signer.sign_release).to eq(:signed) }
     end
-    expect(executor.sign_calls).to eq(["pkg-local"])
+    expect(executor.sign_calls).to eq(["probe.txt", "pkg-local"])
     # The tool itself downloads; the payload never does.
     expect(executor.download_patterns).to contain_exactly(
       "tebako-pkg-2.5.0-linux-gnu-x86_64", "tebako-pkg-2.5.0-linux-gnu-x86_64.sha256"
@@ -748,7 +991,7 @@ RSpec.describe TebakoRelease::Signer do
       File.write(File.join(dir, "out", "flavor-triplet", "pkg-staged"), "BYTES-pkg-staged")
       Dir.chdir(dir) { expect(signer.sign_release).to eq(:signed) }
     end
-    expect(executor.sign_calls).to eq(["pkg-staged"])
+    expect(executor.sign_calls).to eq(["probe.txt", "pkg-staged"])
     # The staged bytes hashed to the listing's digest — no download.
     expect(executor.download_patterns).to contain_exactly(
       "tebako-pkg-2.5.0-linux-gnu-x86_64", "tebako-pkg-2.5.0-linux-gnu-x86_64.sha256"
@@ -765,7 +1008,7 @@ RSpec.describe TebakoRelease::Signer do
       File.write(File.join(dir, "runtime-packages", "pkg-drifted"), "STALE-LOCAL-BYTES")
       Dir.chdir(dir) { expect(signer.sign_release).to eq(:signed) }
     end
-    expect(executor.sign_calls).to eq(["pkg-drifted"])
+    expect(executor.sign_calls).to eq(["probe.txt", "pkg-drifted"])
     expect(executor.download_patterns).to include("pkg-drifted")
   end
 
@@ -787,7 +1030,7 @@ RSpec.describe TebakoRelease::Signer do
 
     expect(signer.sign_release).to eq(:signed)
 
-    expect(executor.sign_calls).to eq(["pkg-lagged"])
+    expect(executor.sign_calls).to eq(["probe.txt", "pkg-lagged"])
     expect(executor.download_patterns.count("pkg-lagged")).to eq(3)
   end
 
@@ -900,7 +1143,7 @@ RSpec.describe TebakoRelease::Signer do
 
     expect(signer.sign_release).to eq(:signed)
 
-    expect(executor.sign_calls).to eq(["pkg-fresh"])
+    expect(executor.sign_calls).to eq(["probe.txt", "pkg-fresh"])
     expect(executor.download_patterns.count("pkg-fresh")).to eq(3)
   end
 
