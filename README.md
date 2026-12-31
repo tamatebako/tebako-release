@@ -99,6 +99,31 @@ The flag spelling above is the one spec 09 §11.8 pins for the keyless verb;
 the gem passes the authority and audience explicitly (they are also present
 in the leg's environment for the CLI).
 
+## The signing tool: probe before signing, and the signer pin
+
+The pass runs the `tebako-pkg` from the newest `tamatebako/tebako` release
+that carries this runner's platform asset and its `.sha256` sidecar. Each
+candidate is downloaded with the sidecar, sha256-verified against it, and
+**probed with the release key** before it is chosen: a one-line detached
+sign (`tebako-pkg sign --key-file <release-key> --no-sums probe.txt` in a
+temp dir, expecting exit 0 and `probe.txt.asc`).
+
+- A signer that fails the probe (`v2.8.112`'s `tebako-pkg` refused the org's
+  subkeys-only release key as `passphrase-missing`) is skipped with a loud
+  log line naming the release, the asset and the engine's error, and the
+  walk continues to the previous complete release (newest→oldest; drafts
+  and sidecar-less releases are skipped).
+- When no candidate signs, the pass fails named with every candidate tried
+  and the engine's error for each.
+- **Pin a signer** with `TEBAKO_SIGNER_VERSION=2.8.111` (or `v2.8.111`), or
+  a `signer_version` field in the factory `contract.yml`
+  (`TEBAKO_SIGNER_VERSION` wins when both are set). A pinned signer is the
+  only candidate: verified by that release's own `.sha256` sidecar, probed
+  before use, and a probe failure is a named failure with no fallback. A
+  malformed pin is a named failure.
+- In `oidc` (keyless) mode there is no key to probe with, so the probe is
+  skipped; a pin still selects the signer release.
+
 ## force_rebuild, the release-object rule
 
 Payload assets are byte-immutable per name — the uploader **never** deletes a
