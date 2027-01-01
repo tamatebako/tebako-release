@@ -25,7 +25,8 @@ module TebakoRelease
       %w[linux-gnu x86_64] => "linux-gnu-x86_64",
       %w[linux-gnu arm64] => "linux-gnu-arm64",
       %w[linux-musl x86_64] => "linux-musl-x86_64",
-      %w[linux-musl arm64] => "linux-musl-arm64"
+      %w[linux-musl arm64] => "linux-musl-arm64",
+      %w[wasi wasm32] => "wasi-wasm32"
     }.freeze
 
     # The spec 38 §3 `org.tebako.triplet` annotation vocabulary (tpkg's
@@ -38,7 +39,8 @@ module TebakoRelease
       "linux-gnu-x86_64" => "x86_64-linux-gnu",
       "linux-gnu-arm64" => "aarch64-linux-gnu",
       "linux-musl-x86_64" => "x86_64-linux-musl",
-      "linux-musl-arm64" => "aarch64-linux-musl"
+      "linux-musl-arm64" => "aarch64-linux-musl",
+      "wasi-wasm32" => "wasm32-wasi"
     }.freeze
 
     # The lookup for callers with no detected host (the release pipeline's
@@ -80,6 +82,7 @@ module TebakoRelease
       when /darwin/ then "macos"
       when /linux-musl/ then "linux-musl"
       when /linux/ then "linux-gnu"
+      when /wasi/ then "wasi"
       else
         raise Error, "no release os id for #{@ostype}"
       end
@@ -89,6 +92,7 @@ module TebakoRelease
       case @arch
       when /^(x86_64|amd64|x64)$/ then "x86_64"
       when /^(aarch64|arm64)$/ then "arm64"
+      when /^wasm32$/ then "wasm32"
       else
         raise Error, "no release arch id for #{@arch}"
       end
