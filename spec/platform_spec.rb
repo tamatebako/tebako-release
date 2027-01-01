@@ -12,6 +12,11 @@ RSpec.describe TebakoRelease::Platform do
     expect(described_class.host_id_for("linux-gnu", "arm64")).to eq("linux-gnu-arm64")
     expect(described_class.host_id_for("linux-musl", "x86_64")).to eq("linux-musl-x86_64")
     expect(described_class.host_id_for("linux-musl", "arm64")).to eq("linux-musl-arm64")
+    expect(described_class.host_id_for("wasi", "wasm32")).to eq("wasi-wasm32")
+  end
+
+  it "maps the wasi release platform id to the wasm32-wasi triplet" do
+    expect(described_class.triplet_for("wasi-wasm32")).to eq("wasm32-wasi")
   end
 
   it "fails named on an unknown pair (never a guessed id)" do
